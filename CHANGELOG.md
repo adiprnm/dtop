@@ -3,6 +3,23 @@
 All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.2.0] - 2026-12-15
+
+### Added
+- SSH remote monitoring: open `dtop` and connect straight to a server
+  without an interactive ssh session first. Destinations are aliases
+  from `~/.ssh/config` (including `Include` files), `user@host[:port]`,
+  a host picker shown on first launch (choice saved as the default in
+  `~/.config/dtop/config`), `--ssh` (repeatable), `--all`, a bare
+  positional host argument, and `$DTOP_SSH`.
+- Multi-host mode: several hosts merge into one container table with a
+  HOST column; the host CPU/RAM overview follows the selected
+  container's host, and logs/actions/shell/files/network views are
+  routed to the container's own host. Host stats are fetched over ssh
+  (`cat /proc/...`); docker calls run as `ssh <dest> docker ...` with
+  ControlMaster multiplexing so polling reuses one connection.
+
+
 ## [0.1.0] - 2026-07-01
 
 Initial release.

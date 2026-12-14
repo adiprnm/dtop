@@ -10,7 +10,7 @@ _actions = []
 dtop.docker_action = lambda *a, **k: _actions.append(a)
 dtop.save_config = lambda *a, **k: None  # no disk writes during test
 # never shell out to `docker logs` during tests
-dtop.get_logs = lambda cid, tail=200, timestamps=True: [
+dtop.get_logs = lambda cid, tail=200, timestamps=True, ssh_dest=None: [
     f"line {i} error" if i == 3 else f"log line {i}" for i in range(60)]
 
 # ---- build a populated model without live threads ----
@@ -287,7 +287,7 @@ check("panel_logs", t_panel_logs)
 
 # 16. filesystem browser: open, navigate in/out, close
 def t_files():
-    dtop.list_container_dir = lambda cid, path: (
+    dtop.list_container_dir = lambda cid, path, ssh_dest=None: (
         [("etc", True), ("bin", True), ("file.txt", False)], "")
     app.mode = "normal"
     app.compute_visible()
@@ -312,13 +312,13 @@ check("files_browser", t_files)
 
 # 17. network view: builds topology + mermaid, renders as overlay
 def t_network():
-    dtop.inspect_json = lambda cid: {
+    dtop.inspect_json = lambda cid, ssh_dest=None: {
         "NetworkSettings": {
             "Networks": {"bridge": {"IPAddress": "172.17.0.2",
                                     "Gateway": "172.17.0.1",
                                     "MacAddress": "aa:bb", "Aliases": ["web"]}},
             "Ports": {"80/tcp": [{"HostIp": "0.0.0.0", "HostPort": "8080"}]}}}
-    dtop._network_peers = lambda net, cid: [("abc123def456", "peer1",
+    dtop._network_peers = lambda net, cid, ssh_dest=None: [("abc123def456", "peer1",
                                              "172.17.0.3")]
     lines = dtop.build_network_view("cid123456789", "web", app.model)
     joined = "\n".join(lines)
@@ -342,7 +342,7 @@ def t_shell():
     run = next(x for x in app.visible if x.state == "running")
     app.sel = app.visible.index(run)
     app.handle("s")
-    assert app.request == ("shell", run.id, run.name), app.request
+    assert app.request == ("shell", run.id, run.name, run.ssh_dest), app.request
     app.request = None
     ex = next((x for x in app.visible if x.state != "running"), None)
     if ex:

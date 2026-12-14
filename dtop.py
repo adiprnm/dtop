@@ -13,8 +13,10 @@ Keys:
   Misc       : ? help    q quit
 """
 
+import glob
 import os
 import re
+import shlex
 import sys
 import json
 import math
@@ -24,14 +26,22 @@ import select
 import signal
 import hashlib
 import subprocess
+import tempfile
 import threading
 import collections
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 # demo mode: when True, all docker-backed helpers serve curated fake data
 DEMO = False
 _DEMO = {"logs": {}, "meta": {}}
+
+# SSH remote mode: destinations to monitor over ssh ([] = this machine).
+# A destination is anything ssh(1) accepts: an alias from ~/.ssh/config
+# ("myserver"), "user@host", optionally with a ":port" suffix.
+SSH_DESTS = []
+SSH_OPTS = []  # extra ssh(1) options from --ssh-opt, used for every ssh call
+SSH_CONFIG_PATH = os.path.expanduser("~/.ssh/config")
 
 # ----------------------------------------------------------------------------
 # Terminal helpers
@@ -218,24 +228,384 @@ set_theme("btop")
 CONFIG_PATH = os.path.expanduser("~/.config/dtop/config")
 
 
-def load_config():
+def load_config_values():
+    values = {}
     try:
         with open(CONFIG_PATH) as f:
             for line in f:
-                if line.startswith("theme=") and not line.startswith("#"):
-                    return line.split("=", 1)[1].strip()
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, val = line.partition("=")
+                values[key.strip()] = val.strip()
     except OSError:
         pass
-    return None
+    return values
 
 
-def save_config(theme):
+def load_config():
+    return load_config_values().get("theme")
+
+
+def save_config(theme=None, ssh=None):
+    # ssh=None leaves any saved ssh default untouched (theme cycling
+    # must not wipe the host chosen in the ssh picker).
+    values = load_config_values()
+    if theme is not None:
+        values["theme"] = theme
+    if ssh is not None:
+        values["ssh"] = ssh
     try:
         os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
         with open(CONFIG_PATH, "w") as f:
-            f.write(f"theme={theme}\n")
+            if "theme" in values:
+                f.write(f"theme={values['theme']}\n")
+            if "ssh" in values:
+                f.write(f"ssh={values['ssh']}\n")
     except OSError:
         pass
+
+
+# ----------------------------------------------------------------------------
+# SSH destinations: discovery from ~/.ssh/config + command wrapping
+# ----------------------------------------------------------------------------
+def ssh_config_entries(path=None):
+    """Concrete hosts from an ssh_config file, in file order.
+
+    Returns [(alias, {"hostname":..., "user":..., "port":...}), ...].
+    Wildcard/negated patterns are skipped; Include directives are followed
+    (relative paths resolve against the including file's directory, as in
+    ~/.ssh). Only the first value for each keyword is kept, like ssh(1).
+    The alias itself is handed to ssh(1) later, so ssh performs the real
+    resolution (jump hosts, keys, agents, ...).
+    """
+    if path is None:
+        path = SSH_CONFIG_PATH
+    entries = {}
+    order = []
+
+    def parse_file(filepath, seen, depth):
+        apath = os.path.abspath(os.path.expanduser(filepath))
+        if apath in seen or depth > 5:
+            return
+        seen.add(apath)
+        try:
+            with open(apath) as f:
+                lines = f.readlines()
+        except OSError:
+            return
+        block = []  # concrete aliases of the current Host block
+        for raw in lines:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            m = re.match(r"([A-Za-z0-9]+)(?:\s*=\s*|\s+)(.*)$", line)
+            if not m:
+                continue
+            key, rest = m.group(1).lower(), m.group(2).strip()
+            if key == "include":
+                base = os.path.dirname(apath)
+                for pat in rest.split():
+                    if pat.startswith("#"):
+                        break
+                    if os.path.isabs(pat):
+                        full = pat
+                    elif pat.startswith("~"):
+                        full = os.path.expanduser(pat)
+                    else:
+                        full = os.path.join(base, pat)
+                        alt = os.path.join(
+                            os.path.expanduser("~/.ssh"), pat)
+                        if not glob.glob(full) and glob.glob(alt):
+                            full = alt
+                    for inc in sorted(glob.glob(os.path.expanduser(full))):
+                        parse_file(inc, seen, depth + 1)
+                continue
+            if key == "host":
+                block = []
+                for pat in rest.split():
+                    if pat.startswith("#"):
+                        break
+                    if pat.startswith("!") or "*" in pat or "?" in pat:
+                        continue
+                    block.append(pat)
+                    if pat not in entries:
+                        entries[pat] = {}
+                        order.append(pat)
+                continue
+            if key == "match":
+                block = []
+                continue
+            if key in ("hostname", "user", "port") and block and rest:
+                val = rest.split()[0]
+                for alias in block:
+                    entries[alias].setdefault(key, val)
+
+    parse_file(path, set(), 0)
+    return [(alias, entries[alias]) for alias in order]
+
+
+def ssh_config_hosts(path=None):
+    return [alias for alias, _ in ssh_config_entries(path)]
+
+
+def split_ssh_dest(dest):
+    """Split 'user@host:2222' / '[::1]:2222' into (hostpart, port|None)."""
+    dest = str(dest).strip()
+    if dest.startswith("["):
+        end = dest.find("]")
+        if end != -1:
+            rest = dest[end + 1:]
+            if rest.startswith(":") and rest[1:].isdigit():
+                return dest[:end + 1], int(rest[1:])
+        return dest, None
+    if dest.count(":") == 1:
+        host, _, port = dest.partition(":")
+        if host and port.isdigit():
+            return host, int(port)
+    return dest, None
+
+
+def ssh_dest_label(dest):
+    if not dest:
+        return "local"
+    return split_ssh_dest(dest)[0]
+
+
+def _ssh_control_path(dest):
+    tag = hashlib.sha256(str(dest).encode()).hexdigest()[:16]
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    return os.path.join(tempfile.gettempdir(),
+                        "dtop-ssh-%s-%s" % (uid, tag))
+
+
+def ssh_argv(dest, tty=False):
+    """argv prefix that runs a command on dest over ssh.
+
+    User --ssh-opt options come before the built-in ControlMaster options
+    so an explicit ControlPath/ConnectTimeout wins (ssh keeps the first
+    value). ControlMaster multiplexes polling onto the one connection
+    (and possible password prompt) established by the preflight check.
+    """
+    host, port = split_ssh_dest(dest)
+    argv = ["ssh"]
+    if port:
+        argv += ["-p", str(port)]
+    if tty:
+        argv.append("-t")
+    argv += list(SSH_OPTS)
+    if not os.environ.get("DTOP_NO_SSH_CONTROL"):
+        argv += ["-o", "ControlMaster=auto",
+                 "-o", "ControlPath=" + _ssh_control_path(dest),
+                 "-o", "ControlPersist=120",
+                 "-o", "ConnectTimeout=10"]
+    argv.append(host)
+    return argv
+
+
+def _default_ssh_dest():
+    return SSH_DESTS[0] if len(SSH_DESTS) == 1 else None
+
+
+def wrap_docker(args, ssh_dest=None, tty=False):
+    """['docker', ...args] locally, or ['ssh', dest, 'docker', ...args]."""
+    dest = ssh_dest if ssh_dest is not None else _default_ssh_dest()
+    if dest:
+        return ssh_argv(dest, tty=tty) + ["docker"] + list(args)
+    return ["docker"] + list(args)
+
+
+def cont_key(cid, ssh_dest=None):
+    """Model dict key for a container (unique across hosts)."""
+    return ("%s|%s" % (ssh_dest, cid)) if ssh_dest else cid
+
+
+def key_dest(key):
+    if "|" in key:
+        return key.split("|", 1)[0] or None
+    return None
+
+
+def _dedupe(items):
+    out = []
+    for it in items:
+        if it is not None and it != "" and it not in out:
+            out.append(it)
+    return out
+
+
+def parse_ssh_cli(argv):
+    """Parse ssh-related CLI options out of argv (sys.argv style).
+
+    Returns the explicit destination list ([] means explicit local),
+    or None when nothing was specified. Raises ValueError on bad usage.
+    Side effect: resets and fills the global SSH_OPTS.
+    """
+    global SSH_OPTS
+    SSH_OPTS = []
+    dests = []
+    explicit = False
+    want_all = False
+    args = list(argv[1:])
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--ssh":
+            if i + 1 >= len(args):
+                raise ValueError("--ssh requires a destination")
+            dests.append(args[i + 1]); explicit = True; i += 2; continue
+        if a.startswith("--ssh="):
+            dests.append(a.split("=", 1)[1]); explicit = True; i += 1; continue
+        if a == "--ssh-opt":
+            if i + 1 >= len(args):
+                raise ValueError("--ssh-opt requires an option")
+            SSH_OPTS += shlex.split(args[i + 1]); i += 2; continue
+        if a.startswith("--ssh-opt="):
+            SSH_OPTS += shlex.split(a.split("=", 1)[1]); i += 1; continue
+        if a == "--all":
+            want_all = True; explicit = True; i += 1; continue
+        if a == "--theme" and i + 1 < len(args):
+            i += 2; continue
+        if a.startswith("-"):
+            i += 1; continue
+        dests.append(a); explicit = True; i += 1
+    if want_all:
+        for alias in ssh_config_hosts():
+            if alias not in dests:
+                dests.append(alias)
+        if not dests:
+            raise ValueError("--all: no hosts found in ~/.ssh/config")
+    if not explicit:
+        return None
+    return _dedupe(dests)
+
+
+def resolve_ssh_dests(argv=None):
+    """CLI args > $DTOP_SSH > saved config default > None (unresolved)."""
+    if argv is None:
+        argv = sys.argv
+    explicit = parse_ssh_cli(argv)
+    if explicit is not None:
+        return explicit
+    env = os.environ.get("DTOP_SSH", "").strip()
+    if env:
+        return _dedupe(p.strip() for p in env.split(","))
+    saved = load_config_values().get("ssh", "").strip()
+    if saved:
+        if saved == "local":
+            return []
+        return _dedupe(p.strip() for p in saved.split(","))
+    return None
+
+
+def build_host_options(entries=None):
+    """Picker rows: [(label, [dests])] — [] = local, [alias] = via ssh."""
+    if entries is None:
+        entries = ssh_config_entries()
+    options = [("local \u2014 this machine", [])]
+    for alias, info in entries:
+        detail = ""
+        if info.get("hostname"):
+            detail = info["hostname"]
+            if info.get("user"):
+                detail = info["user"] + "@" + detail
+            if info.get("port"):
+                detail += ":" + info["port"]
+        label = alias + (f" ({detail})" if detail else "")
+        options.append((label, [alias]))
+    if len(entries) > 1:
+        options.append((f"all hosts ({len(entries)})",
+                        [alias for alias, _ in entries]))
+    return options
+
+
+def choose_hosts_interactively(options=None):
+    """Raw-mode menu of build_host_options(); returns the picked dest
+    list ([] = local) or None when aborted with q/esc/Ctrl-C."""
+    if options is None:
+        options = build_host_options()
+    if len(options) <= 1:
+        return []
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    sel = 0
+    prev = None
+    try:
+        tty.setraw(fd)
+        while True:
+            w, h = shutil_size()
+            scr = Screen(w, h)
+            bw = max(20, min(76, w - 4))
+            bh = min(h - 2, len(options) + 5)
+            bx = max(0, (w - bw) // 2)
+            by = max(0, (h - bh) // 2)
+            draw_box(scr, bx, by, bw, bh, "dtop \u2014 select host (ssh)",
+                     tcolor=Theme.c_proc)
+            scr.put(bx + 2, by + 1, "hosts from ~/.ssh/config",
+                    Theme.dim)
+            for j, (label, _) in enumerate(options):
+                ly = by + 3 + j
+                if ly >= by + bh - 2:
+                    break
+                if j == sel:
+                    scr.fill_bg(bx + 1, ly, bw - 2, 1, Theme.sel_bg)
+                    scr.put(bx + 2, ly, "\u25b6 " + label[:bw - 6],
+                            Theme.sel_fg, Theme.sel_bg, attr=1)
+                else:
+                    scr.put(bx + 2, ly, "  " + label[:bw - 6], Theme.fg)
+            scr.put(bx + 2, by + bh - 2,
+                    "\u2191\u2193 select \u00b7 enter open (saved as default) \u00b7 q quit",
+                    Theme.dim)
+            sys.stdout.write(scr.diff(prev))
+            sys.stdout.flush()
+            prev = scr
+            done = False
+            for k in read_keys(0.2):
+                if k in ("q", "esc", "\x03"):
+                    return None
+                elif k in ("up", "k"):
+                    sel = max(0, sel - 1)
+                elif k in ("down", "j"):
+                    sel = min(len(options) - 1, sel + 1)
+                elif k in ("home", "g"):
+                    sel = 0
+                elif k in ("end", "G"):
+                    sel = len(options) - 1
+                elif k == "enter":
+                    return list(options[sel][1])
+    finally:
+        try:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        except Exception:
+            pass
+        sys.stdout.write(RESET + CUR_SHOW + CLEAR)
+        sys.stdout.flush()
+
+
+def preflight_dests(dests):
+    """Verify ssh+docker reachability per dest before the TUI starts.
+
+    Runs in cooked mode so a password/host-key prompt works; the
+    ControlMaster connection it establishes is reused by all polling.
+    Unreachable hosts are dropped with a warning; returns the live dests.
+    """
+    ok = []
+    for dest in dests or []:
+        try:
+            p = subprocess.run(
+                wrap_docker(["version", "--format", "{{.Server.Version}}"],
+                            dest),
+                stdout=subprocess.PIPE, text=True, timeout=25)
+            good = p.returncode == 0
+        except Exception:
+            good = False
+        if good:
+            ok.append(dest)
+        else:
+            sys.stderr.write(
+                f"dtop: warning: cannot reach {dest} via ssh/docker; "
+                "skipping it\n")
+    return ok
 
 
 # ----------------------------------------------------------------------------
@@ -614,6 +984,8 @@ class Container:
         self.networks = ""
         self.health = ""
         self.compose = ""
+        self.ssh_dest = None        # ssh destination it lives on (None=local)
+        self.host_label = "local"
         # live stats
         self.cpu = 0.0
         self.mem_pct = 0.0
@@ -636,6 +1008,10 @@ class Container:
         self.mem_h = collections.deque(maxlen=HIST)
         self.rx_h = collections.deque(maxlen=HIST)
         self.tx_h = collections.deque(maxlen=HIST)
+
+    @property
+    def key(self):
+        return cont_key(self.id, self.ssh_dest)
 
     def update_stats(self, d, now):
         self.cpu = parse_pct(d.get("CPUPerc", "0"))
@@ -675,6 +1051,9 @@ class Model:
         self.host = ""
         self.n_images = 0
         self.err = ""
+        self.host_stats = {}   # ssh dest ("" = local) -> per-host stats dict
+        self.errs = {}         # ssh dest ("" = local) -> last collector error
+        self.active_dest = None
         # host metrics
         self.ncpu = os.cpu_count() or 1
         self.cpu_total = 0.0
@@ -694,13 +1073,75 @@ class Model:
         with self.lock:
             return [self.conts[c] for c in self.order if c in self.conts]
 
+    def _entry(self, ssh_dest=None):
+        # per-host stats entry (created on first use). Holds everything the
+        # single-host fields below used to hold, one set per ssh destination.
+        key = ssh_dest or ""
+        e = self.host_stats.get(key)
+        if e is None:
+            e = {
+                "hostname": "", "docker_ver": "", "n_images": 0,
+                "ncpu": os.cpu_count() or 1,
+                "cpu_total": 0.0, "cpu_cores": [],
+                "cpu_h": collections.deque(maxlen=HIST),
+                "mem_total": 0, "mem_used": 0, "mem_pct": 0.0,
+                "mem_h": collections.deque(maxlen=HIST),
+                "swap_total": 0, "swap_used": 0,
+                "load": (0.0, 0.0, 0.0),
+                "_prev_cpu": None, "_prev_cores": None,
+            }
+            self.host_stats[key] = e
+        return e
+
+    def sync_host_view(self, container=None):
+        """Mirror the active host's stats into the legacy single-host
+        fields the renderer reads. Active = the selected container's
+        host, else the first configured host. No-op without host_stats
+        (e.g. tests that populate the legacy fields directly)."""
+        if not self.host_stats:
+            return
+        dest = None
+        if container is not None and getattr(container, "ssh_dest", None) \
+                and container.ssh_dest in self.host_stats:
+            dest = container.ssh_dest
+        elif SSH_DESTS and SSH_DESTS[0] in self.host_stats:
+            dest = SSH_DESTS[0]
+        elif "" in self.host_stats:
+            dest = ""
+        else:
+            dest = next(iter(self.host_stats))
+        e = self.host_stats[dest]
+        self.active_dest = dest or None
+        self.host = e["hostname"]
+        self.docker_ver = e["docker_ver"]
+        self.n_images = e["n_images"]
+        self.ncpu = e["ncpu"] or 1
+        self.cpu_total = e["cpu_total"]
+        self.cpu_cores = e["cpu_cores"]
+        self.cpu_h = e["cpu_h"]
+        self.mem_total = e["mem_total"]
+        self.mem_used = e["mem_used"]
+        self.mem_pct = e["mem_pct"]
+        self.mem_h = e["mem_h"]
+        self.swap_total = e["swap_total"]
+        self.swap_used = e["swap_used"]
+        self.load = e["load"]
+        self.err = self.errs.get(dest, "")
+
+    def host_ncpu(self, ssh_dest=None):
+        e = self.host_stats.get(ssh_dest or "")
+        if e and e.get("ncpu"):
+            return e["ncpu"]
+        return self.ncpu
+
 
 # ----------------------------------------------------------------------------
 # Collectors (threads)
 # ----------------------------------------------------------------------------
 def run_json_lines(args):
     try:
-        p = subprocess.run(args, capture_output=True, text=True, timeout=30)
+        p = subprocess.run(args, capture_output=True, text=True, timeout=30,
+                           stdin=subprocess.DEVNULL)
     except Exception as e:
         return None, str(e)
     if p.returncode != 0:
@@ -717,25 +1158,32 @@ def run_json_lines(args):
     return out, ""
 
 
-def ps_loop(model, stop):
+def ps_loop(model, stop, ssh_dest=None):
     while not stop.is_set():
-        rows, err = run_json_lines(
-            ["docker", "ps", "-a", "--no-trunc", "--format", "{{json .}}"])
+        rows, err = run_json_lines(wrap_docker(
+            ["ps", "-a", "--no-trunc", "--format", "{{json .}}"], ssh_dest))
         with model.lock:
             if err:
-                model.err = err
+                model.errs[ssh_dest or ""] = err
+                if len(SSH_DESTS) <= 1:
+                    model.err = err
             elif rows is not None:
-                model.err = ""
+                model.errs.pop(ssh_dest or "", None)
+                if len(SSH_DESTS) <= 1:
+                    model.err = ""
                 seen = []
                 for r in rows:
                     cid = r.get("ID", "")[:12]
                     if not cid:
                         continue
-                    seen.append(cid)
-                    c = model.conts.get(cid)
+                    key = cont_key(cid, ssh_dest)
+                    seen.append(key)
+                    c = model.conts.get(key)
                     if c is None:
                         c = Container(cid)
-                        model.conts[cid] = c
+                        c.ssh_dest = ssh_dest
+                        c.host_label = ssh_dest_label(ssh_dest)
+                        model.conts[key] = c
                     c.name = r.get("Names", "")
                     c.image = r.get("Image", "")
                     c.state = r.get("State", "")
@@ -749,144 +1197,244 @@ def ps_loop(model, stop):
                     m = re.search(r'com\.docker\.compose\.project=([^,]+)',
                                   labels)
                     c.compose = m.group(1) if m else ""
-                model.order = seen
-                # drop removed
-                for cid in list(model.conts):
-                    if cid not in seen:
-                        del model.conts[cid]
+                # replace only this host's slice of the order list so
+                # concurrent per-host loops don't clobber each other
+                model.order = [k for k in model.order
+                               if key_dest(k) != ssh_dest] + seen
+                # drop removed containers of this host
+                for key in list(model.conts):
+                    if model.conts[key].ssh_dest == ssh_dest \
+                            and key not in seen:
+                        del model.conts[key]
         stop.wait(2.0)
 
 
-def stats_loop(model, stop):
+def stats_loop(model, stop, ssh_dest=None):
     while not stop.is_set():
-        rows, err = run_json_lines(
-            ["docker", "stats", "--no-stream", "--format", "{{json .}}"])
+        rows, err = run_json_lines(wrap_docker(
+            ["stats", "--no-stream", "--format", "{{json .}}"], ssh_dest))
         now = time.time()
         if rows is not None:
             with model.lock:
                 for r in rows:
                     cid = r.get("ID", "")[:12]
-                    c = model.conts.get(cid)
+                    if not cid:
+                        continue
+                    key = cont_key(cid, ssh_dest)
+                    c = model.conts.get(key)
                     if c is None:
                         c = Container(cid)
+                        c.ssh_dest = ssh_dest
+                        c.host_label = ssh_dest_label(ssh_dest)
                         c.name = r.get("Name", "")
-                        model.conts[cid] = c
+                        model.conts[key] = c
+                        if key not in model.order:
+                            model.order.append(key)
                     c.update_stats(r, now)
                 # zero out stats for non-running to avoid stale graphs
-                running_ids = {r.get("ID", "")[:12] for r in rows}
-                for cid, c in model.conts.items():
-                    if cid not in running_ids and c.state != "running":
+                running_ids = {cont_key(r.get("ID", "")[:12], ssh_dest)
+                               for r in rows}
+                for key, c in model.conts.items():
+                    if c.ssh_dest == ssh_dest and key not in running_ids \
+                            and c.state != "running":
                         c.cpu = 0.0
         stop.wait(0.3)
 
 
-def meta_loop(model, stop):
+def meta_loop(model, stop, ssh_dest=None):
     while not stop.is_set():
         try:
             p = subprocess.run(
-                ["docker", "version", "--format", "{{.Server.Version}}"],
-                capture_output=True, text=True, timeout=10)
+                wrap_docker(["version", "--format", "{{.Server.Version}}"],
+                            ssh_dest),
+                capture_output=True, text=True, timeout=10,
+                stdin=subprocess.DEVNULL)
             ver = p.stdout.strip()
         except Exception:
             ver = ""
         try:
-            pi = subprocess.run(["docker", "images", "-q"],
-                                capture_output=True, text=True, timeout=10)
+            pi = subprocess.run(wrap_docker(["images", "-q"], ssh_dest),
+                                capture_output=True, text=True, timeout=10,
+                                stdin=subprocess.DEVNULL)
             nimg = len([x for x in pi.stdout.splitlines() if x.strip()])
         except Exception:
             nimg = 0
-        host = os.uname().nodename if hasattr(os, "uname") else ""
         with model.lock:
-            model.docker_ver = ver
-            model.n_images = nimg
-            model.host = host
+            e = model._entry(ssh_dest)
+            e["docker_ver"] = ver
+            e["n_images"] = nimg
+            if not ssh_dest:
+                # local hostname; remote hostnames arrive via update_host
+                e["hostname"] = (os.uname().nodename
+                                 if hasattr(os, "uname") else "")
+            if len(SSH_DESTS) <= 1:
+                model.docker_ver = e["docker_ver"]
+                model.n_images = e["n_images"]
+                model.host = e["hostname"]
         stop.wait(10.0)
 
 
-def read_proc_stat():
+_HOST_PROC_FILES = ["/proc/stat", "/proc/meminfo", "/proc/loadavg",
+                    "/proc/sys/kernel/hostname"]
+_MEMINFO_RE = re.compile(r"^(\w+):\s+(\d+)\s*kB")
+_LOADAVG_RE = re.compile(
+    r"^(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)"
+    r"\s+\d+/\d+\s+\d+\s*$")
+
+
+def fetch_host_text(ssh_dest=None):
+    """Concatenated /proc/stat+meminfo+loadavg+hostname, from this
+    machine or from a remote host over ssh (one call, parsed apart)."""
+    if ssh_dest:
+        try:
+            p = subprocess.run(ssh_argv(ssh_dest) + ["cat"] + _HOST_PROC_FILES,
+                               capture_output=True, text=True, timeout=15,
+                               stdin=subprocess.DEVNULL)
+            return p.stdout or ""
+        except Exception:
+            return ""
+    out = []
+    for path in _HOST_PROC_FILES:
+        try:
+            with open(path) as f:
+                out.append(f.read())
+        except OSError:
+            pass
+    return "".join(out)
+
+
+def parse_host_text(text):
     cores = {}
     total = None
-    try:
-        with open("/proc/stat") as f:
-            for line in f:
-                if line.startswith("cpu"):
-                    parts = line.split()
-                    name = parts[0]
-                    vals = list(map(int, parts[1:8]))
-                    idle = vals[3] + vals[4]
-                    tot = sum(vals)
-                    if name == "cpu":
-                        total = (idle, tot)
-                    else:
-                        cores[name] = (idle, tot)
-    except OSError:
-        pass
-    return total, cores
+    mem = {}
+    load = (0.0, 0.0, 0.0)
+    hostname = ""
+    for line in (text or "").splitlines():
+        if line.startswith("cpu"):
+            parts = line.split()
+            try:
+                vals = list(map(int, parts[1:8]))
+            except (ValueError, IndexError):
+                continue
+            if len(vals) < 7:
+                continue
+            idle = vals[3] + vals[4]
+            tot = sum(vals)
+            if parts[0] == "cpu":
+                total = (idle, tot)
+            else:
+                cores[parts[0]] = (idle, tot)
+            continue
+        m = _MEMINFO_RE.match(line)
+        if m:
+            mem[m.group(1)] = int(m.group(2)) * 1024
+            continue
+        m = _LOADAVG_RE.match(line)
+        if m:
+            load = (float(m.group(1)), float(m.group(2)),
+                    float(m.group(3)))
+            continue
+        s = line.strip()
+        if s and ":" not in s and not s[0].isdigit():
+            hostname = s  # trailing /proc/sys/kernel/hostname line
+    return {"total": total, "cores": cores, "mem": mem, "load": load,
+            "hostname": hostname}
+
+
+def read_proc_stat():
+    parsed = parse_host_text(fetch_host_text(None))
+    return parsed["total"], parsed["cores"]
 
 
 def update_host(model):
-    total, cores = read_proc_stat()
-    with model.lock:
-        if total and model._prev_cpu:
-            di = total[0] - model._prev_cpu[0]
-            dt = total[1] - model._prev_cpu[1]
-            if dt > 0:
-                model.cpu_total = max(0.0, min(100.0, 100.0 * (1 - di / dt)))
-                model.cpu_h.append(model.cpu_total)
-        model._prev_cpu = total
-        if cores and model._prev_cores:
-            usage = []
-            for k in sorted(cores, key=lambda s: int(s[3:])):
-                if k in model._prev_cores:
-                    di = cores[k][0] - model._prev_cores[k][0]
-                    dt = cores[k][1] - model._prev_cores[k][1]
-                    usage.append(max(0.0, min(100.0, 100.0 * (1 - di / dt)))
-                                 if dt > 0 else 0.0)
-            model.cpu_cores = usage
-        model._prev_cores = cores
-        # memory
-        try:
-            mem = {}
-            with open("/proc/meminfo") as f:
-                for line in f:
-                    k, v = line.split(":", 1)
-                    mem[k] = int(v.strip().split()[0]) * 1024
-            model.mem_total = mem.get("MemTotal", 0)
-            avail = mem.get("MemAvailable", mem.get("MemFree", 0))
-            model.mem_used = model.mem_total - avail
-            model.mem_pct = (100.0 * model.mem_used / model.mem_total
-                             if model.mem_total else 0.0)
-            model.mem_h.append(model.mem_pct)
-            model.swap_total = mem.get("SwapTotal", 0)
-            model.swap_used = model.swap_total - mem.get("SwapFree", 0)
-        except OSError:
-            pass
-        try:
-            model.load = os.getloadavg()
-        except (OSError, AttributeError):
-            pass
+    dests = list(SSH_DESTS) if SSH_DESTS else [None]
+    for dest in dests:
+        parsed = parse_host_text(fetch_host_text(dest))
+        total, cores, mem = parsed["total"], parsed["cores"], parsed["mem"]
+        with model.lock:
+            e = model._entry(dest)
+            if parsed["hostname"]:
+                e["hostname"] = parsed["hostname"]
+            if total and e["_prev_cpu"]:
+                di = total[0] - e["_prev_cpu"][0]
+                dt = total[1] - e["_prev_cpu"][1]
+                if dt > 0:
+                    e["cpu_total"] = max(
+                        0.0, min(100.0, 100.0 * (1 - di / dt)))
+                    e["cpu_h"].append(e["cpu_total"])
+            e["_prev_cpu"] = total
+            if cores:
+                e["ncpu"] = len(cores)
+            if cores and e["_prev_cores"]:
+                usage = []
+                for k in sorted(cores, key=lambda s: int(s[3:])):
+                    if k in e["_prev_cores"]:
+                        di = cores[k][0] - e["_prev_cores"][k][0]
+                        dt = cores[k][1] - e["_prev_cores"][k][1]
+                        usage.append(max(0.0, min(100.0,
+                                                  100.0 * (1 - di / dt)))
+                                     if dt > 0 else 0.0)
+                e["cpu_cores"] = usage
+            e["_prev_cores"] = cores
+            if mem:
+                e["mem_total"] = mem.get("MemTotal", 0)
+                avail = mem.get("MemAvailable", mem.get("MemFree", 0))
+                e["mem_used"] = e["mem_total"] - avail
+                e["mem_pct"] = (100.0 * e["mem_used"] / e["mem_total"]
+                                if e["mem_total"] else 0.0)
+                e["mem_h"].append(e["mem_pct"])
+                e["swap_total"] = mem.get("SwapTotal", 0)
+                e["swap_used"] = e["swap_total"] - mem.get("SwapFree", 0)
+            e["load"] = parsed["load"]
+    # mirror the first host into the legacy fields (render re-syncs to
+    # the selected container's host every frame via sync_host_view)
+    first = model.host_stats.get(dests[0] or "")
+    if first is not None:
+        model.host = first["hostname"]
+        model.ncpu = first["ncpu"] or model.ncpu
+        model.cpu_total = first["cpu_total"]
+        model.cpu_cores = first["cpu_cores"]
+        model.cpu_h = first["cpu_h"]
+        model.mem_total = first["mem_total"]
+        model.mem_used = first["mem_used"]
+        model.mem_pct = first["mem_pct"]
+        model.mem_h = first["mem_h"]
+        model.swap_total = first["swap_total"]
+        model.swap_used = first["swap_used"]
+        model.load = first["load"]
+        model._prev_cpu = first["_prev_cpu"]
+        model._prev_cores = first["_prev_cores"]
+
+
+def host_loop(model, stop):
+    # background: over ssh each fetch costs a round-trip per host, which
+    # must not stall the UI loop (update_host itself stays synchronous
+    # for --selftest and tests)
+    while not stop.is_set():
+        update_host(model)
+        stop.wait(1.0)
 
 
 # ----------------------------------------------------------------------------
 # Docker actions
 # ----------------------------------------------------------------------------
-def docker_action(action, cid, name, toast):
+def docker_action(action, cid, name, toast, ssh_dest=None):
     if DEMO:
         toast(f"{action} {name} — demo mode, no real action", Theme.info)
         return
     def run():
-        args = {
-            "start": ["docker", "start", cid],
-            "stop": ["docker", "stop", cid],
-            "restart": ["docker", "restart", cid],
-            "pause": ["docker", "pause", cid],
-            "unpause": ["docker", "unpause", cid],
-            "kill": ["docker", "kill", cid],
-            "remove": ["docker", "rm", "-f", cid],
-        }[action]
+        args = wrap_docker({
+            "start": ["start", cid],
+            "stop": ["stop", cid],
+            "restart": ["restart", cid],
+            "pause": ["pause", cid],
+            "unpause": ["unpause", cid],
+            "kill": ["kill", cid],
+            "remove": ["rm", "-f", cid],
+        }[action], ssh_dest)
         try:
             p = subprocess.run(args, capture_output=True, text=True,
-                               timeout=60)
+                               timeout=60, stdin=subprocess.DEVNULL)
             if p.returncode == 0:
                 toast(f"{action} {name}: ok", Theme.ok)
             else:
@@ -896,45 +1444,48 @@ def docker_action(action, cid, name, toast):
     threading.Thread(target=run, daemon=True).start()
 
 
-def get_logs(cid, tail=500, timestamps=True):
+def get_logs(cid, tail=500, timestamps=True, ssh_dest=None):
     if DEMO:
         return list(_DEMO["logs"].get(cid, ["(no logs)"]))[-tail:]
-    args = ["docker", "logs", "--tail", str(tail)]
+    args = wrap_docker(["logs", "--tail", str(tail)], ssh_dest)
     if timestamps:
         args.append("--timestamps")
     args.append(cid)
     try:
-        p = subprocess.run(args, capture_output=True, text=True, timeout=20)
+        p = subprocess.run(args, capture_output=True, text=True, timeout=20,
+                           stdin=subprocess.DEVNULL)
         text = p.stdout + p.stderr
         return text.splitlines() or ["(no output)"]
     except Exception as e:
         return [f"error: {e}"]
 
 
-def get_inspect(cid):
+def get_inspect(cid, ssh_dest=None):
     if DEMO:
         return json.dumps([_demo_inspect(cid)], indent=4).splitlines()
     try:
-        p = subprocess.run(["docker", "inspect", cid],
-                           capture_output=True, text=True, timeout=20)
+        p = subprocess.run(wrap_docker(["inspect", cid], ssh_dest),
+                           capture_output=True, text=True, timeout=20,
+                           stdin=subprocess.DEVNULL)
         return p.stdout.splitlines() or ["(empty)"]
     except Exception as e:
         return [f"error: {e}"]
 
 
-def inspect_json(cid):
+def inspect_json(cid, ssh_dest=None):
     if DEMO:
         return _demo_inspect(cid)
     try:
-        p = subprocess.run(["docker", "inspect", cid],
-                           capture_output=True, text=True, timeout=20)
+        p = subprocess.run(wrap_docker(["inspect", cid], ssh_dest),
+                           capture_output=True, text=True, timeout=20,
+                           stdin=subprocess.DEVNULL)
         data = json.loads(p.stdout)
         return data[0] if data else None
     except Exception:
         return None
 
 
-def list_container_dir(cid, path):
+def list_container_dir(cid, path, ssh_dest=None):
     """Return (entries, error). Each entry is (name, is_dir). Uses `ls`
     inside the container; degrades gracefully if ls is absent."""
     if DEMO:
@@ -942,8 +1493,10 @@ def list_container_dir(cid, path):
     script = ("LC_ALL=C ls -Ap --group-directories-first -- %s 2>/dev/null "
               "|| LC_ALL=C ls -Ap -- %s") % (_shq(path), _shq(path))
     try:
-        p = subprocess.run(["docker", "exec", cid, "sh", "-c", script],
-                           capture_output=True, text=True, timeout=15)
+        p = subprocess.run(
+            wrap_docker(["exec", cid, "sh", "-c", script], ssh_dest),
+            capture_output=True, text=True, timeout=15,
+            stdin=subprocess.DEVNULL)
     except Exception as e:
         return [], str(e)
     if p.returncode != 0:
@@ -972,10 +1525,10 @@ def _norm_path(base, name):
     return joined or "/"
 
 
-def build_network_view(cid, name, model):
+def build_network_view(cid, name, model, ssh_dest=None):
     """Build scrollable lines describing the container's network setup,
     an ASCII topology, and a copy-pasteable Mermaid diagram."""
-    info = inspect_json(cid)
+    info = inspect_json(cid, ssh_dest)
     lines = []
     if not info:
         return ["(could not inspect container)"]
@@ -990,7 +1543,7 @@ def build_network_view(cid, name, model):
     # gather peers per network via `docker network inspect`
     peers_by_net = {}
     for net in nets:
-        peers_by_net[net] = _network_peers(net, cid)
+        peers_by_net[net] = _network_peers(net, cid, ssh_dest)
 
     lines.append("── networks ──")
     for net, ncfg in nets.items():
@@ -1058,13 +1611,15 @@ def build_network_view(cid, name, model):
     return lines
 
 
-def _network_peers(net, self_cid):
+def _network_peers(net, self_cid, ssh_dest=None):
     """Return [(short_id, name, ipv4), ...] for containers on `net`."""
     if DEMO:
         return _demo_peers(net)
     try:
-        p = subprocess.run(["docker", "network", "inspect", net],
-                           capture_output=True, text=True, timeout=15)
+        p = subprocess.run(
+            wrap_docker(["network", "inspect", net], ssh_dest),
+            capture_output=True, text=True, timeout=15,
+            stdin=subprocess.DEVNULL)
         data = json.loads(p.stdout)
     except Exception:
         return []
@@ -1154,7 +1709,7 @@ class App:
         self.show_all = True
         self.filter = ""
         self.mode = "normal"   # normal | filter | confirm | logs | inspect | help
-        self.confirm = None    # (action, cid, name)
+        self.confirm = None    # (action, cid, name, ssh_dest)
         self.overlay_lines = []
         self.overlay_off = 0
         self.overlay_maxoff = 0
@@ -1174,6 +1729,7 @@ class App:
         self.log_fetching = set()
         # filesystem browser state
         self.fs_cid = None
+        self.fs_dest = None
         self.fs_name = ""
         self.fs_path = "/"
         self.fs_items = []       # [(name, is_dir)]
@@ -1183,28 +1739,30 @@ class App:
         # request for the main loop to perform a terminal-suspending action
         self.request = None      # ("shell", cid, name) etc.
 
-    def ensure_panel_logs(self, cid, tail=200, interval=2.0):
+    def ensure_panel_logs(self, cid, tail=200, interval=2.0, ssh_dest=None):
         """Kick off a background log fetch for cid if stale/missing."""
+        key = cont_key(cid, ssh_dest)
         now = time.monotonic()
         with self.log_lock:
-            if cid in self.log_fetching:
+            if key in self.log_fetching:
                 return
-            last = self.log_fetch_t.get(cid, 0)
-            if cid in self.log_cache and now - last < interval:
+            last = self.log_fetch_t.get(key, 0)
+            if key in self.log_cache and now - last < interval:
                 return
-            self.log_fetching.add(cid)
+            self.log_fetching.add(key)
 
         def run():
-            lines = get_logs(cid, tail=tail, timestamps=False)
+            lines = get_logs(cid, tail=tail, timestamps=False,
+                             ssh_dest=ssh_dest)
             with self.log_lock:
-                self.log_cache[cid] = lines
-                self.log_fetch_t[cid] = time.monotonic()
-                self.log_fetching.discard(cid)
+                self.log_cache[key] = lines
+                self.log_fetch_t[key] = time.monotonic()
+                self.log_fetching.discard(key)
         threading.Thread(target=run, daemon=True).start()
 
-    def panel_logs(self, cid):
+    def panel_logs(self, key):
         with self.log_lock:
-            return self.log_cache.get(cid)
+            return self.log_cache.get(key)
 
     def set_toast(self, msg, col=None):
         self.toast_msg = msg
@@ -1228,6 +1786,8 @@ class App:
             f = self.filter.lower()
             conts = [c for c in conts if f in c.name.lower()
                      or f in c.image.lower() or f in c.id.lower()
+                     or f in c.host_label.lower()
+                     or (c.ssh_dest and f in c.ssh_dest.lower())
                      or f in c.compose.lower()]
         name, keyf = SORT_FIELDS[self.sort_i]
         conts.sort(key=keyf, reverse=self.reverse)
@@ -1286,7 +1846,7 @@ class App:
         elif key in ("l", "enter"):
             c = self.selected()
             if c:
-                self.overlay_lines = get_logs(c.id)
+                self.overlay_lines = get_logs(c.id, ssh_dest=c.ssh_dest)
                 self.overlay_off = max(0, len(self.overlay_lines) - 1)
                 self.overlay_title = f"logs: {c.name}"
                 self.mode = "logs"
@@ -1294,7 +1854,7 @@ class App:
         elif key == "i":
             c = self.selected()
             if c:
-                self.overlay_lines = get_inspect(c.id)
+                self.overlay_lines = get_inspect(c.id, ssh_dest=c.ssh_dest)
                 self.overlay_off = 0
                 self.overlay_title = f"inspect: {c.name}"
                 self.mode = "inspect"
@@ -1302,8 +1862,8 @@ class App:
         elif key == "n":
             c = self.selected()
             if c:
-                self.overlay_lines = build_network_view(c.id, c.name,
-                                                        self.model)
+                self.overlay_lines = build_network_view(
+                    c.id, c.name, self.model, c.ssh_dest)
                 self.overlay_off = 0
                 self.overlay_title = f"network: {c.name}"
                 self.mode = "net"
@@ -1315,7 +1875,7 @@ class App:
         elif key == "s":
             c = self.selected()
             if c and c.state == "running":
-                self.request = ("shell", c.id, c.name)
+                self.request = ("shell", c.id, c.name, c.ssh_dest)
             elif c:
                 self.set_toast("shell: container not running", Theme.warn)
         elif key == "?":
@@ -1330,6 +1890,7 @@ class App:
             self.set_toast("files: container not running", Theme.warn)
             return
         self.fs_cid = c.id
+        self.fs_dest = c.ssh_dest
         self.fs_name = c.name
         self.fs_path = "/"
         self.fs_sel = 0
@@ -1338,7 +1899,8 @@ class App:
         self.mode = "files"
 
     def _load_fs(self):
-        items, err = list_container_dir(self.fs_cid, self.fs_path)
+        items, err = list_container_dir(self.fs_cid, self.fs_path,
+                                      self.fs_dest)
         self.fs_err = err
         if self.fs_path != "/":
             items = [("..", True)] + items
@@ -1375,7 +1937,8 @@ class App:
                     self.fs_sel = 0
                     self._load_fs()
         elif key == "s":  # shell into container at current path
-            self.request = ("shell", self.fs_cid, self.fs_name)
+            self.request = ("shell", self.fs_cid, self.fs_name,
+                            self.fs_dest)
             self.mode = "normal"
 
     def _action_key(self, key):
@@ -1383,20 +1946,22 @@ class App:
         if not c:
             return
         if key == "S":
-            docker_action("start", c.id, c.name, self.set_toast)
+            docker_action("start", c.id, c.name, self.set_toast,
+                          c.ssh_dest)
         elif key == "R":
-            docker_action("restart", c.id, c.name, self.set_toast)
+            docker_action("restart", c.id, c.name, self.set_toast,
+                          c.ssh_dest)
         elif key == "P":
             act = "unpause" if c.state == "paused" else "pause"
-            docker_action(act, c.id, c.name, self.set_toast)
+            docker_action(act, c.id, c.name, self.set_toast, c.ssh_dest)
         elif key == "T":
-            self.confirm = ("stop", c.id, c.name)
+            self.confirm = ("stop", c.id, c.name, c.ssh_dest)
             self.mode = "confirm"
         elif key == "K":
-            self.confirm = ("kill", c.id, c.name)
+            self.confirm = ("kill", c.id, c.name, c.ssh_dest)
             self.mode = "confirm"
         elif key == "D":
-            self.confirm = ("remove", c.id, c.name)
+            self.confirm = ("remove", c.id, c.name, c.ssh_dest)
             self.mode = "confirm"
 
     def _handle_filter(self, key):
@@ -1412,8 +1977,8 @@ class App:
 
     def _handle_confirm(self, key):
         if key in ("y", "Y", "enter"):
-            action, cid, name = self.confirm
-            docker_action(action, cid, name, self.set_toast)
+            action, cid, name, ssh_dest = (list(self.confirm) + [None])[:4]
+            docker_action(action, cid, name, self.set_toast, ssh_dest)
             self.mode = "normal"
             self.confirm = None
         elif key in ("n", "N", "esc", "q"):
@@ -1449,19 +2014,22 @@ class App:
             c = self.selected()
             if c:
                 if self.mode == "logs":
-                    self.overlay_lines = get_logs(c.id)
+                    self.overlay_lines = get_logs(
+                        c.id, ssh_dest=c.ssh_dest)
                     self.overlay_off = 10 ** 9
                 elif self.mode == "inspect":
-                    self.overlay_lines = get_inspect(c.id)
+                    self.overlay_lines = get_inspect(
+                        c.id, ssh_dest=c.ssh_dest)
                 else:
-                    self.overlay_lines = build_network_view(c.id, c.name,
-                                                            self.model)
+                    self.overlay_lines = build_network_view(
+                        c.id, c.name, self.model, c.ssh_dest)
         self.overlay_off = max(0, min(self.overlay_off, self.overlay_maxoff))
 
     # -- rendering -------------------------------------------------------
     def render(self, w, h):
         scr = Screen(w, h)
         self.compute_visible()
+        self.model.sync_host_view(self.selected())
         self._draw_header(scr, w)
         host_h = 9 if h >= 26 else 7
         if h < 18:
@@ -1500,6 +2068,13 @@ class App:
         running = sum(1 for c in m.snapshot() if c.state == "running")
         total = len(m.snapshot())
         info = f"docker {m.docker_ver}  {m.host}"
+        if SSH_DESTS and not DEMO:
+            where = m.active_dest or (SSH_DESTS[0] if len(SSH_DESTS) == 1
+                                      else "")
+            if where:
+                info += f"  via ssh {ssh_dest_label(where)}"
+            if len(SSH_DESTS) > 1:
+                info += f" ({len(SSH_DESTS)} hosts)"
         scr.put(11, 0, info, Theme.dim)
         stat = f"containers {running}/{total}  images {m.n_images}"
         scr.put(11 + len(info) + 2, 0, stat, Theme.hdr)
@@ -1596,6 +2171,10 @@ class App:
             rcols.append(("NET↓", 10))
         if iw > 100:
             rcols.append(("PIDS", 5))
+        if len(SSH_DESTS) > 1 and iw > 70:
+            hw = max(6, min(18, max(
+                (len(c.host_label) for c in self.visible), default=4)))
+            rcols.append(("HOST", hw))
         gap = 1
         rblock = sum(wd for _, wd in rcols) + gap * (len(rcols) - 1)
         rx0 = ix + iw - rblock                  # first col of right block
@@ -1644,15 +2223,16 @@ class App:
             scr.put(name_x, ry, c.name[:name_w],
                     Theme.sel_fg if selected else Theme.fg, bg,
                     attr=1 if selected else 0)
+            c_ncpu = self.model.host_ncpu(c.ssh_dest)
             if graph_w >= 6 and c.cpu_h:
                 peak = max(max(c.cpu_h), 10.0)   # autoscale shape to own peak
                 braille_spark(scr, graph_x, ry, graph_w, c.cpu_h, peak,
-                              Theme.g_cpu, bg, color_max=100.0 * ncpu)
+                              Theme.g_cpu, bg, color_max=100.0 * c_ncpu)
             colx = rx0
             for lbl, wd in rcols:
                 if lbl in ("CPU%", "MEM%"):
                     if lbl == "CPU%":
-                        frac = min(1.0, c.cpu / (100.0 * ncpu))
+                        frac = min(1.0, c.cpu / (100.0 * c_ncpu))
                         stops = Theme.g_cpu
                         val = f"{c.cpu:.1f}"
                     else:
@@ -1672,6 +2252,9 @@ class App:
                             Theme.fg, bg)
                 elif lbl == "NET↓":
                     scr.put(colx, ry, human_rate(c.net_rx_rate).rjust(wd),
+                            Theme.info, bg)
+                elif lbl == "HOST":
+                    scr.put(colx, ry, c.host_label[:wd].rjust(wd),
                             Theme.info, bg)
                 else:  # PIDS
                     scr.put(colx, ry, str(c.pids).rjust(wd), Theme.dim, bg)
@@ -1699,6 +2282,9 @@ class App:
         scr.put(ix + len(c.state) + 1, yy, f"{c.status}"[:iw - len(c.state) - 1],
                 Theme.dim); yy += 1
         scr.put(ix, yy, f"id    {c.id}", Theme.dim); yy += 1
+        if c.ssh_dest:
+            scr.put(ix, yy, f"host  {c.host_label}"[:iw], Theme.info)
+            yy += 1
         scr.put(ix, yy, f"image {c.image}"[:iw], Theme.fg); yy += 1
         if c.compose:
             scr.put(ix, yy, f"proj  {c.compose}"[:iw], Theme.dim); yy += 1
@@ -1718,7 +2304,7 @@ class App:
         else:
             gh, nh = 0, 0
 
-        ncpu = self.model.ncpu
+        ncpu = self.model.host_ncpu(c.ssh_dest)
         if gh > 0:
             scr.put(ix, yy, f"CPU {c.cpu:.1f}%", Theme.c_cpu, attr=1)
             meter(scr, ix + 11, yy, iw - 11,
@@ -1764,8 +2350,8 @@ class App:
             scr.put(ix, y + 1, "select a container", Theme.dim)
             scr.reset_clip()
             return
-        self.ensure_panel_logs(c.id)
-        lines = self.panel_logs(c.id)
+        self.ensure_panel_logs(c.id, ssh_dest=c.ssh_dest)
+        lines = self.panel_logs(c.key)
         if lines is None:
             scr.put(ix, y + 1, "loading…", Theme.dim)
             scr.reset_clip()
@@ -1960,7 +2546,7 @@ class App:
         scr.reset_clip()
 
     def _draw_confirm(self, scr, w, h):
-        action, cid, name = self.confirm
+        action, cid, name = (list(self.confirm) + [None])[:3]
         msg = f"{action} '{name}' ?"
         bw = max(40, len(msg) + 8)
         bh = 5
@@ -1983,11 +2569,17 @@ class App:
 # ----------------------------------------------------------------------------
 def start_threads(model):
     stop = threading.Event()
-    threads = [
-        threading.Thread(target=ps_loop, args=(model, stop), daemon=True),
-        threading.Thread(target=stats_loop, args=(model, stop), daemon=True),
-        threading.Thread(target=meta_loop, args=(model, stop), daemon=True),
-    ]
+    threads = [threading.Thread(target=host_loop, args=(model, stop),
+                              daemon=True)]
+    for dest in (list(SSH_DESTS) if SSH_DESTS else [None]):
+        threads += [
+            threading.Thread(target=ps_loop, args=(model, stop, dest),
+                             daemon=True),
+            threading.Thread(target=stats_loop, args=(model, stop, dest),
+                             daemon=True),
+            threading.Thread(target=meta_loop, args=(model, stop, dest),
+                             daemon=True),
+        ]
     for t in threads:
         t.start()
     return stop
@@ -2285,21 +2877,24 @@ def selftest():
         app.compute_visible()
         sel = app.selected()
         if sel:
-            app.log_cache[sel.id] = get_logs(sel.id, tail=60)
-            app.log_fetch_t[sel.id] = time.monotonic()
+            app.log_cache[sel.key] = get_logs(sel.id, tail=60)
+            app.log_fetch_t[sel.key] = time.monotonic()
         w = int(os.environ.get("COLUMNS", 130))
         h = int(os.environ.get("LINES", 42))
         sys.stdout.write("\n".join(app.render(w, h).to_lines()) + RESET + "\n")
         return
-    rows, err = run_json_lines(
-        ["docker", "ps", "-a", "--no-trunc", "--format", "{{json .}}"])
+    first_dest = SSH_DESTS[0] if SSH_DESTS else None
+    rows, err = run_json_lines(wrap_docker(
+        ["ps", "-a", "--no-trunc", "--format", "{{json .}}"], first_dest))
     now = time.time()
     if rows:
         seen = []
         for r in rows:
             cid = r.get("ID", "")[:12]
-            seen.append(cid)
+            seen.append(cont_key(cid, first_dest))
             c = Container(cid)
+            c.ssh_dest = first_dest
+            c.host_label = ssh_dest_label(first_dest)
             c.name = r.get("Names", "")
             c.image = r.get("Image", "")
             c.state = r.get("State", "")
@@ -2308,14 +2903,14 @@ def selftest():
             labels = r.get("Labels", "")
             m = re.search(r'com\.docker\.compose\.project=([^,]+)', labels)
             c.compose = m.group(1) if m else ""
-            model.conts[cid] = c
+            model.conts[c.key] = c
         model.order = seen
-    srows, _ = run_json_lines(
-        ["docker", "stats", "--no-stream", "--format", "{{json .}}"])
+    srows, _ = run_json_lines(wrap_docker(
+        ["stats", "--no-stream", "--format", "{{json .}}"], first_dest))
     if srows:
         for r in srows:
             cid = r.get("ID", "")[:12]
-            c = model.conts.get(cid)
+            c = model.conts.get(cont_key(cid, first_dest))
             if c:
                 for k in range(20):
                     c.update_stats(r, now + k * 0.5)
@@ -2339,13 +2934,25 @@ def selftest():
         [model.mem_pct] * 80, maxlen=HIST)
     model.cpu_cores = [50 + 40 * math.sin(i) for i in range(model.ncpu)]
     model.docker_ver = "test"
-    model.host = os.uname().nodename
+    if not SSH_DESTS:
+        model.host = os.uname().nodename
+    _entry = model.host_stats.get(first_dest or "")
+    if _entry is not None:
+        # render syncs from the per-host entry; keep the fakes there too
+        _entry["docker_ver"] = model.docker_ver
+        _entry["hostname"] = model.host
+        _entry["cpu_h"] = model.cpu_h
+        _entry["mem_h"] = model.mem_h
+        _entry["cpu_cores"] = model.cpu_cores
+        _entry["ncpu"] = model.ncpu
     app = App(model)
     app.compute_visible()
     sel = app.selected()
     if sel:                      # warm the panel-logs cache synchronously
-        app.log_cache[sel.id] = get_logs(sel.id, tail=60, timestamps=False)
-        app.log_fetch_t[sel.id] = time.monotonic()
+        app.log_cache[sel.key] = get_logs(sel.id, tail=60,
+                                          timestamps=False,
+                                          ssh_dest=sel.ssh_dest)
+        app.log_fetch_t[sel.key] = time.monotonic()
     w = int(os.environ.get("COLUMNS", 130))
     h = int(os.environ.get("LINES", 42))
     scr = app.render(w, h)
@@ -2368,7 +2975,7 @@ def apply_cli_theme():
     return True
 
 
-def run_interactive_shell(fd, old_termios, cid, name):
+def run_interactive_shell(fd, old_termios, cid, name, ssh_dest=None):
     """Drop out of the TUI, exec an interactive shell in the container,
     then hand control back to the caller (which restores the TUI)."""
     # leave raw mode + alt screen so the child owns the real terminal
@@ -2385,7 +2992,8 @@ def run_interactive_shell(fd, old_termios, cid, name):
     script = ("if command -v bash >/dev/null 2>&1; then exec bash; "
               "else exec sh; fi")
     try:
-        subprocess.call(["docker", "exec", "-it", cid, "sh", "-c", script])
+        subprocess.call(wrap_docker(
+            ["exec", "-it", cid, "sh", "-c", script], ssh_dest, tty=True))
     except Exception as e:
         print(f"shell error: {e}")
         try:
@@ -2403,15 +3011,24 @@ def run_interactive_shell(fd, old_termios, cid, name):
 
 USAGE = """dtop {ver} - a btop-styled TUI to monitor & manage Docker containers
 
-usage: dtop [options]
+usage: dtop [options] [host]
 
 options:
+  --ssh DEST       monitor DEST over ssh: an alias from ~/.ssh/config,
+                   user@host, or user@host:port (repeat for many hosts)
+  --ssh-opt OPT    extra ssh(1) option, repeatable (e.g. -i ~/.ssh/id_x)
+  --all            monitor all hosts listed in ~/.ssh/config at once
   --demo           run with curated fake data (great for screenshots/trying it)
   --theme NAME     start with a color theme ({themes})
   --list-themes    list available themes and exit
   --selftest       render one frame to stdout and exit (no TTY needed)
   --version        print version and exit
   -h, --help       show this help and exit
+
+With no host at all, dtop uses $DTOP_SSH (comma-separated), then the
+host saved in ~/.config/dtop/config, then (when ~/.ssh/config defines
+hosts) a picker listing them; otherwise it monitors this machine.
+A bare positional argument is shorthand for --ssh <host>.
 
 In-app keys: press ? for the full list. q to quit.
 Config (persisted theme) lives at ~/.config/dtop/config.
@@ -2430,8 +3047,15 @@ def main():
         for n in THEME_ORDER:
             print(n + ("  (current)" if n == (load_config() or "btop") else ""))
         return
-    global DEMO
+    global DEMO, SSH_DESTS
     DEMO = "--demo" in sys.argv
+    try:
+        dests = resolve_ssh_dests(sys.argv)
+    except ValueError as e:
+        sys.stderr.write(f"dtop: {e}\n")
+        sys.exit(2)
+    SSH_DESTS = dests if dests is not None else []
+    unresolved_ssh = dests is None
     ok = apply_cli_theme()
     if "--selftest" in sys.argv or "--once" in sys.argv:
         selftest()
@@ -2443,6 +3067,24 @@ def main():
         sys.stderr.write("dtop: needs an interactive terminal "
                          "(try --selftest to render one frame)\n")
         sys.exit(1)
+
+    if unresolved_ssh and not DEMO:
+        entries = ssh_config_entries()
+        if entries:
+            picked = choose_hosts_interactively(
+                build_host_options(entries))
+            if picked is None:
+                return
+            SSH_DESTS = picked
+            save_config(Theme.name,
+                        ssh=(",".join(SSH_DESTS) if SSH_DESTS else "local"))
+    if SSH_DESTS and not DEMO:
+        reachable = preflight_dests(SSH_DESTS)
+        if not reachable:
+            sys.stderr.write("dtop: no reachable ssh hosts "
+                             "(see warnings above)\n")
+            sys.exit(1)
+        SSH_DESTS = reachable
 
     model = Model()
     if DEMO:
@@ -2470,7 +3112,6 @@ def main():
                          + f"{CSI}48;2;{bg[0]};{bg[1]};{bg[2]}m" + CLEAR)
         sys.stdout.flush()
         prev_screen = None
-        last_host = 0.0
         last_draw = 0.0
         w, h = shutil_size()
         running = True
@@ -2487,21 +3128,19 @@ def main():
                 break
             # terminal-suspending requests (e.g. shell into a container)
             if app.request:
-                kind, cid, name = app.request
+                kind, cid, name, ssh_dest = \
+                    (list(app.request) + [None])[:4]
                 app.request = None
                 if kind == "shell" and DEMO:
                     app.set_toast("shell disabled in demo mode", Theme.warn)
                 elif kind == "shell":
-                    run_interactive_shell(fd, old, cid, name)
+                    run_interactive_shell(fd, old, cid, name, ssh_dest)
                     prev_screen = None
                     bg = Theme.bg
                     sys.stdout.write(f"{CSI}48;2;{bg[0]};{bg[1]};{bg[2]}m"
                                      + CLEAR)
                     app.set_toast(f"exited shell: {name}", Theme.accent)
             now = time.time()
-            if not DEMO and now - last_host >= 1.0:
-                update_host(model)
-                last_host = now
             if resize_flag["v"]:
                 w, h = shutil_size()
                 resize_flag["v"] = False

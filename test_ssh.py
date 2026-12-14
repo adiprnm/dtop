@@ -1,0 +1,358 @@
+#!/usr/bin/env python3
+"""Tests for dtop's ssh remote support. Hermetic: no real ssh/docker
+servers are contacted (the integration test uses fake ssh/docker shims
+on PATH that execute locally)."""
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import textwrap
+
+import dtop
+
+fails = []
+
+
+def check(name, fn):
+    try:
+        fn()
+        print(f"  ok   {name}")
+    except Exception as e:
+        import traceback
+        fails.append(name)
+        print(f"  FAIL {name}: {e}")
+        traceback.print_exc()
+
+
+def reset_globals():
+    dtop.SSH_DESTS = []
+    dtop.SSH_OPTS = []
+
+
+# 1. ~/.ssh/config discovery: aliases, wildcards, Include, key=value form
+def t_ssh_config():
+    with tempfile.TemporaryDirectory() as td:
+        sshdir = os.path.join(td, ".ssh")
+        os.makedirs(os.path.join(sshdir, "config.d"))
+        with open(os.path.join(sshdir, "config"), "w") as f:
+            f.write(textwrap.dedent("""                # comment
+                Host bastion prod-*
+                    HostName bastion.example.com
+                    User ops
+                    Port 2222
+                Host *.internal !secret.internal
+                    HostName internal.example.com
+                Host web1 web2
+                    HostName 10.0.0.5
+                    User deploy
+                Include config.d/*.conf
+                Host db1
+                    HostName=db.internal
+                    Port=2200
+                """))
+        with open(os.path.join(sshdir, "config.d", "extra.conf"), "w") as f:
+            f.write("Host cache1\n    HostName cache.internal\n")
+        entries = dtop.ssh_config_entries(os.path.join(sshdir, "config"))
+        aliases = [a for a, _ in entries]
+        assert aliases == ["bastion", "web1", "web2", "cache1", "db1"], aliases
+        info = dict(entries)
+        assert info["bastion"] == {"hostname": "bastion.example.com",
+                                   "user": "ops", "port": "2222"}, info["bastion"]
+        assert info["web2"]["hostname"] == "10.0.0.5"
+        assert info["db1"] == {"hostname": "db.internal", "port": "2200"}, info["db1"]
+        assert dtop.ssh_config_hosts(os.path.join(sshdir, "config")) == aliases
+check("ssh_config_entries", t_ssh_config)
+
+
+# 2. CLI parsing: --ssh (repeatable), positional, --ssh-opt, --theme skip
+def t_parse_cli():
+    reset_globals()
+    dests = dtop.parse_ssh_cli(
+        ["dtop", "--ssh", "a@h:2222", "--ssh", "b", "pos1",
+         "--theme", "dracula"])
+    assert dests == ["a@h:2222", "b", "pos1"], dests
+    assert dtop.SSH_OPTS == []
+    dests = dtop.parse_ssh_cli(
+        ["dtop", "--ssh-opt", "-i ~/.ssh/id_x -J jump", "--ssh=h2"])
+    assert dests == ["h2"], dests
+    assert dtop.SSH_OPTS == ["-i", "~/.ssh/id_x", "-J", "jump"], dtop.SSH_OPTS
+    assert dtop.parse_ssh_cli(["dtop"]) is None
+    assert dtop.parse_ssh_cli(["dtop", "--demo"]) is None
+    for bad in (["dtop", "--ssh"], ["dtop", "--ssh-opt"]):
+        try:
+            dtop.parse_ssh_cli(bad)
+            raise AssertionError(f"expected ValueError for {bad}")
+        except ValueError:
+            pass
+check("parse_ssh_cli", t_parse_cli)
+
+
+# 3. --all expands from ssh_config_hosts
+def t_parse_all():
+    reset_globals()
+    orig = dtop.ssh_config_hosts
+    dtop.ssh_config_hosts = lambda path=None: ["h1", "h2"]
+    try:
+        assert dtop.parse_ssh_cli(["dtop", "--all"]) == ["h1", "h2"]
+        got = dtop.parse_ssh_cli(["dtop", "--all", "--ssh", "extra"])
+        assert got == ["extra", "h1", "h2"], got
+    finally:
+        dtop.ssh_config_hosts = orig
+check("parse_all", t_parse_all)
+
+
+# 4. precedence: CLI > $DTOP_SSH > saved config > None; saved "local" = []
+def t_resolve():
+    reset_globals()
+    orig = dtop.load_config_values
+    try:
+        dtop.load_config_values = lambda: {"ssh": "saved1,saved2"}
+        os.environ["DTOP_SSH"] = "env1, env2"
+        assert dtop.resolve_ssh_dests(["dtop", "--ssh", "cli"]) == ["cli"]
+        assert dtop.resolve_ssh_dests(["dtop"]) == ["env1", "env2"]
+        del os.environ["DTOP_SSH"]
+        assert dtop.resolve_ssh_dests(["dtop"]) == ["saved1", "saved2"]
+        dtop.load_config_values = lambda: {"ssh": "local"}
+        assert dtop.resolve_ssh_dests(["dtop"]) == []
+        dtop.load_config_values = lambda: {}
+        assert dtop.resolve_ssh_dests(["dtop"]) is None
+    finally:
+        dtop.load_config_values = orig
+        os.environ.pop("DTOP_SSH", None)
+check("resolve_precedence", t_resolve)
+
+
+# 5. dest splitting (port suffix, IPv6 brackets)
+def t_split():
+    assert dtop.split_ssh_dest("myserver") == ("myserver", None)
+    assert dtop.split_ssh_dest("user@h") == ("user@h", None)
+    assert dtop.split_ssh_dest("user@h:2222") == ("user@h", 2222)
+    assert dtop.split_ssh_dest("h:22") == ("h", 22)
+    assert dtop.split_ssh_dest("[::1]:2200") == ("[::1]", 2200)
+    assert dtop.split_ssh_dest("[::1]") == ("[::1]", None)
+check("split_ssh_dest", t_split)
+
+
+# 6. command wrapping: local unchanged, remote goes through ssh
+def t_wrap():
+    reset_globals()
+    assert dtop.wrap_docker(["ps"]) == ["docker", "ps"]
+    dtop.SSH_DESTS = ["onlyone"]
+    assert dtop.wrap_docker(["ps"])[0] == "ssh"
+    reset_globals()
+    argv = dtop.wrap_docker(["ps", "-a"], "u@h:2222")
+    assert argv[0] == "ssh", argv
+    assert "-p" in argv and argv[argv.index("-p") + 1] == "2222", argv
+    di = argv.index("docker")
+    assert argv[di - 1] == "u@h", argv
+    assert argv[di + 1:di + 3] == ["ps", "-a"], argv
+    assert any(a.startswith("ControlPath=") for a in argv), argv
+    reset_globals()
+check("wrap_docker", t_wrap)
+
+
+# 7. container keys are unique across hosts
+def t_cont_key():
+    reset_globals()
+    c = dtop.Container("abc123")
+    assert c.key == "abc123"
+    c.ssh_dest = "srv1"
+    c.host_label = "srv1"
+    assert c.key == "srv1|abc123"
+    assert dtop.key_dest(c.key) == "srv1"
+    assert dtop.key_dest("abc123") is None
+check("cont_key", t_cont_key)
+
+
+# 8. remote /proc parsing + update_host into per-host entry (+legacy mirror)
+_FIXTURE = (
+    "cpu  100 0 100 800 0 0 0 0 0 0\n"
+    "cpu0 50 0 50 400 0 0 0 0 0 0\n"
+    "cpu1 50 0 50 400 0 0 0 0 0 0\n"
+    "MemTotal:       16777216 kB\n"
+    "MemAvailable:    8388608 kB\n"
+    "SwapTotal:       2097152 kB\n"
+    "SwapFree:        1048576 kB\n"
+    "0.50 0.40 0.30 1/123 4567\n"
+    "remotehost\n"
+)
+
+
+def t_parse_host_text():
+    p = dtop.parse_host_text(_FIXTURE)
+    assert p["total"] is not None and len(p["cores"]) == 2, p
+    assert p["mem"]["MemTotal"] == 16777216 * 1024
+    assert p["load"] == (0.5, 0.4, 0.3), p
+    assert p["hostname"] == "remotehost", p
+
+
+def t_update_host_remote():
+    reset_globals()
+    orig_fetch = dtop.fetch_host_text
+    dtop.fetch_host_text = lambda dest=None: _FIXTURE
+    dtop.SSH_DESTS = ["srv1"]
+    try:
+        m = dtop.Model()
+        dtop.update_host(m)
+        dtop.update_host(m)
+        e = m.host_stats["srv1"]
+        assert e["hostname"] == "remotehost", e
+        assert e["ncpu"] == 2
+        assert abs(e["mem_pct"] - 50.0) < 0.01, e["mem_pct"]
+        assert m.mem_pct == e["mem_pct"]  # legacy mirror (first host)
+    finally:
+        dtop.fetch_host_text = orig_fetch
+        reset_globals()
+check("parse_host_text", t_parse_host_text)
+check("update_host_remote", t_update_host_remote)
+
+
+# 9. preflight keeps reachable dests only
+def t_preflight():
+    reset_globals()
+    orig = dtop.wrap_docker
+    dtop.wrap_docker = lambda args, dest=None, tty=False: \
+        ["true"] if dest == "good" else ["false"]
+    try:
+        assert dtop.preflight_dests(["good", "bad"]) == ["good"]
+        assert dtop.preflight_dests([]) == []
+    finally:
+        dtop.wrap_docker = orig
+check("preflight_dests", t_preflight)
+
+
+# 10. picker options: local, each alias, then all-hosts when >1
+def t_picker_options():
+    entries = [("a", {"hostname": "10.0.0.1", "user": "ops", "port": "22"}),
+               ("b", {})]
+    opts = dtop.build_host_options(entries)
+    assert opts[0] == ("local \u2014 this machine", []), opts
+    assert opts[1] == ("a (ops@10.0.0.1:22)", ["a"]), opts
+    assert opts[2] == ("b", ["b"]), opts
+    assert opts[3][1] == ["a", "b"], opts
+check("picker_options", t_picker_options)
+
+
+# 11. multi-host model renders HOST column; header follows selected host
+def t_multi_render():
+    reset_globals()
+    orig_logs = dtop.get_logs
+    dtop.get_logs = lambda *a, **k: ["log line"]
+    orig_save = dtop.save_config
+    dtop.save_config = lambda *a, **k: None
+    dtop.SSH_DESTS = ["srv-a", "srv-b"]
+    try:
+        m = dtop.Model()
+        for dest, cname in (("srv-a", "web-a"), ("srv-b", "web-b")):
+            c = dtop.Container("sameid000001")
+            c.name = cname
+            c.state = "running"
+            c.ssh_dest = dest
+            c.host_label = dest
+            m.conts[c.key] = c
+            m.order.append(c.key)
+            e = m._entry(dest)
+            e["hostname"] = dest + "-host"
+            e["docker_ver"] = "29.0"
+            e["ncpu"] = 4
+        app = dtop.App(m)
+        scr = app.render(170, 44)
+        joined = "\n".join("".join(row) for row in scr.ch)
+        assert "web-a" in joined and "web-b" in joined, "containers missing"
+        assert "HOST" in joined, "no HOST column in multi-host mode"
+        assert "srv-a" in joined and "srv-b" in joined, "host labels missing"
+        assert "2 hosts" in joined, "header should announce host count"
+    finally:
+        dtop.get_logs = orig_logs
+        dtop.save_config = orig_save
+        reset_globals()
+check("multi_host_render", t_multi_render)
+
+
+# 12. end-to-end: fake ssh+docker shims, --ssh --selftest renders remote data
+def t_e2e_fake_ssh():
+    reset_globals()
+    repo = os.path.dirname(os.path.abspath(__file__))
+    with tempfile.TemporaryDirectory() as td:
+        bindir = os.path.join(td, "bin")
+        os.makedirs(bindir)
+        docker_shim = textwrap.dedent("""\
+            #!/usr/bin/env python3
+            import json, sys
+            a = sys.argv[1:]
+            if a[:1] == ["ps"]:
+                print(json.dumps({
+                    "ID": "aaaa1111222233334444", "Names": "remote-canary",
+                    "Image": "img:x", "State": "running", "Status": "Up",
+                    "Command": "/bin/true", "Ports": "", "CreatedAt": "",
+                    "Networks": "bridge", "HealthStatus": "", "Labels": ""}))
+            elif a[:1] == ["stats"]:
+                print(json.dumps({
+                    "ID": "aaaa1111222233334444", "Name": "remote-canary",
+                    "CPUPerc": "12.50%", "MemPerc": "25.00%",
+                    "MemUsage": "512MiB / 2GiB", "NetIO": "1kB / 2kB",
+                    "BlockIO": "0B / 0B", "PIDs": "7"}))
+            elif a[:1] == ["version"]:
+                print("29.fake")
+            elif a[:1] == ["images"]:
+                print("sha256:aaa\\nsha256:bbb")
+            elif a[:1] == ["logs"]:
+                print("canary log line")
+            else:
+                print(json.dumps([]))
+            """)
+        ssh_shim = textwrap.dedent("""\
+            #!/bin/sh
+            while [ $# -gt 0 ]; do
+              case "$1" in
+                -p|-o|-i|-J|-F|-l) shift 2 ;;
+                -*) shift ;;
+                *) break ;;
+              esac
+            done
+            shift
+            exec "$@"
+            """)
+        def _undent(body):
+            # shim sources are indented to function level; strip exactly
+            # that (dedent leaves the string's first line untouched)
+            return "\n".join(
+                ln[12:] if ln.startswith(" " * 12) else ln
+                for ln in body.splitlines()) + "\n"
+
+        for name, body in (("docker", docker_shim), ("ssh", ssh_shim)):
+            p = os.path.join(bindir, name)
+            with open(p, "w") as f:
+                f.write(_undent(body))
+            os.chmod(p, 0o755)
+        env = dict(os.environ)
+        env["PATH"] = bindir + os.pathsep + env.get("PATH", "")
+        env["HOME"] = td
+        env["COLUMNS"] = "140"
+        env["LINES"] = "44"
+        env.pop("DTOP_SSH", None)
+        _dbg = subprocess.run([os.path.join(bindir, "ssh"), "fakehost",
+                                 "docker", "ps"],
+                                capture_output=True, text=True, env=env)
+        assert "remote-canary" in _dbg.stdout, (
+            "shim broken rc=%s out=%r err=%r shim=%r"
+            % (_dbg.returncode, _dbg.stdout[:400], _dbg.stderr[:800],
+               open(os.path.join(bindir, "docker")).read()[:500]))
+        r = subprocess.run(
+            [sys.executable, os.path.join(repo, "dtop.py"),
+             "--ssh", "fakehost", "--selftest"],
+            capture_output=True, text=True, timeout=60, env=env, cwd=repo)
+        assert r.returncode == 0, (r.returncode, r.stderr[-2000:])
+        plain = re.sub(r"\x1b\[[0-9;]*m", "", r.stdout)
+        assert "remote-canary" in plain, "fake remote container not rendered"
+        assert "via ssh fakehost" in plain, "header should show ssh dest"
+        assert "canary log line" in plain, "remote logs not fetched"
+check("e2e_fake_ssh_selftest", t_e2e_fake_ssh)
+
+reset_globals()
+print()
+if fails:
+    print(f"FAILED: {len(fails)} -> {fails}")
+    sys.exit(1)
+print("ALL SSH TESTS PASSED")

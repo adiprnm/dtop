@@ -7,6 +7,10 @@ import dtop
 
 # never touch real containers / threads
 dtop.docker_action = lambda *a, **k: None
+dtop.SSH_DESTS = []
+dtop.resolve_ssh_dests = lambda argv=None: []
+dtop.choose_hosts_interactively = lambda options=None: []
+dtop.preflight_dests = lambda dests: list(dests or [])
 dtop.start_threads = lambda model: types.SimpleNamespace(set=lambda: None)
 # keep update_host (reads /proc, harmless & real)
 
