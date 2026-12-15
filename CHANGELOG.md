@@ -3,6 +3,15 @@
 All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.3.1] - 2026-12-15
+
+### Fixed
+- Remote docker calls broke on arguments containing spaces
+  (`docker: 'docker ps' accepts no arguments`): ssh joins argv and
+  the remote shell re-splits it, so the whole remote command is now
+  sent as one `shlex.join`ed string. This also fixes `exec -c`
+  scripts with `;`/spaces over ssh.
+
 ## [0.3.0] - 2026-12-15
 
 ### Added

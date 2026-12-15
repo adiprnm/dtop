@@ -30,7 +30,7 @@ import tempfile
 import threading
 import collections
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 # demo mode: when True, all docker-backed helpers serve curated fake data
 DEMO = False
@@ -408,10 +408,18 @@ def _default_ssh_dest():
 
 
 def wrap_docker(args, ssh_dest=None, tty=False):
-    """['docker', ...args] locally, or ['ssh', dest, 'docker', ...args]."""
+    """['docker', ...args] locally, or ['ssh', dest, <one shell command>].
+
+    ssh joins its command arguments with spaces and the remote shell
+    re-parses them, so an argv-style list would split arguments that
+    contain spaces (e.g. --format '{{json .}}' -> a stray '.}}' arg:
+    "docker: 'docker ps' accepts no arguments"). Send a single
+    shlex.join'ed command string instead, which the remote shell
+    parses back into exactly the intended argv."""
     dest = ssh_dest if ssh_dest is not None else _default_ssh_dest()
     if dest:
-        return ssh_argv(dest, tty=tty) + ["docker"] + list(args)
+        cmd = shlex.join(["docker"] + list(args))
+        return ssh_argv(dest, tty=tty) + [cmd]
     return ["docker"] + list(args)
 
 

@@ -144,9 +144,16 @@ def t_wrap():
     argv = dtop.wrap_docker(["ps", "-a"], "u@h:2222")
     assert argv[0] == "ssh", argv
     assert "-p" in argv and argv[argv.index("-p") + 1] == "2222", argv
-    di = argv.index("docker")
-    assert argv[di - 1] == "u@h", argv
-    assert argv[di + 1:di + 3] == ["ps", "-a"], argv
+    assert argv[-2] == "u@h", argv
+    assert argv[-1] == "docker ps -a", argv
+    # regression: args with spaces/shell metachars must survive the
+    # ssh join + remote-shell reparse as single arguments
+    fmt = dtop.wrap_docker(["ps", "--format", "{{json .}}"], "u@h")[-1]
+    assert dtop.shlex.split(fmt) == ["docker", "ps", "--format",
+                                     "{{json .}}"], fmt
+    exe = dtop.wrap_docker(["exec", "cid", "sh", "-c", "a; b"], "u@h")[-1]
+    assert dtop.shlex.split(exe) == ["docker", "exec", "cid", "sh", "-c",
+                                     "a; b"], exe
     assert any(a.startswith("ControlPath=") for a in argv), argv
     reset_globals()
 check("wrap_docker", t_wrap)
@@ -312,7 +319,7 @@ def t_e2e_fake_ssh():
               esac
             done
             shift
-            exec "$@"
+            exec sh -c "$*"
             """)
         def _undent(body):
             # shim sources are indented to function level; strip exactly
