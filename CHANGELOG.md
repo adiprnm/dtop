@@ -3,6 +3,15 @@
 All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.3.0] - 2026-12-15
+
+### Added
+- In-TUI host switching: press `H` to open the ssh host picker without
+  quitting (current host preselected). Switching suspends the TUI for
+  ssh preflight (password prompts work), restarts the collectors for
+  the new destination(s), and saves the choice as the new default;
+  a failed switch keeps the current host.
+
 ## [0.2.0] - 2026-12-15
 
 ### Added

@@ -21,7 +21,7 @@ A [btop](https://github.com/aristocratos/btop)-styled terminal UI to **monitor a
 - **Live logs panel** across the bottom, following the selected container (error/warn lines highlighted). Press `l` for a large, scrollable, wrap-toggleable full log view.
 - **Manage containers** — start, stop, restart, pause/unpause, kill, and remove (destructive actions ask to confirm).
 - **Explore** — `s` shell into a container (`exec` bash/sh), `f` browse its filesystem, `n` view its network setup with an ASCII topology **and a copy-paste Mermaid diagram**.
-- **Remote SSH hosts** — monitor servers without SSH-ing in first: destinations come from `~/.ssh/config` (aliases, `Include`s, jump hosts, keys), via a built-in host picker, `--ssh`/`--all`, or `$DTOP_SSH`. Multiple hosts can be watched at once in a single merged table (see below).
+- **Remote SSH hosts** — monitor servers without SSH-ing in first: destinations come from `~/.ssh/config` (aliases, `Include`s, jump hosts, keys), via a built-in host picker, `--ssh`/`--all`, or `$DTOP_SSH`. Multiple hosts can be watched at once in a single merged table (see below). Press `H` in the TUI to switch hosts without quitting.
 - **Themes** — 6 built-in (`btop`, `gruvbox`, `dracula`, `nord`, `tokyo-night`, `matrix`); cycle live with `t` (persisted), or `--theme NAME`.
 - **Robust rendering** — diff-based redraws (low bandwidth over SSH), wide-character/emoji aware, tab-safe, and everything clipped to its panel.
 - **Zero dependencies** — pure Python standard library, single file.
@@ -112,6 +112,8 @@ How destinations resolve, in order:
 
 Destinations are handed to `ssh` verbatim, so everything in your config just works: aliases, jump hosts (`ProxyJump`), identity files, agents. Wildcard `Host` patterns are skipped in discovery/picking. Extra options can be passed with repeatable `--ssh-opt` (e.g. `--ssh-opt '-J bastion'`).
 
+Inside the TUI, press `H` at any time to switch hosts without quitting: the same picker opens with the current host preselected and marked, ssh authentication for the new host happens on a suspended terminal (so password prompts work), a failed switch keeps the current host, and a successful switch is saved as the new default.
+
 With several hosts, containers merge into one table with a `HOST` column; the host overview (CPU/RAM) and header follow the selected container's host, and logs, actions, shell, files and network views are routed to each container's own host. The `/` filter also matches host names. Unreachable hosts are skipped with a warning when several are configured; a single unreachable `--ssh` target exits with an error.
 
 The first connection may prompt for a password/host key (before the TUI starts). Polling reuses that one connection via ssh `ControlMaster` multiplexing — key/agent auth is recommended. Set `DTOP_NO_SSH_CONTROL=1` to disable multiplexing.
@@ -132,6 +134,7 @@ The first connection may prompt for a password/host key (before the TUI starts).
 | `n` | network setup + Mermaid diagram |
 | `S` `T` `R` `P` `K` `D` | start · stop · restart · pause/unpause · kill · remove |
 | `t` | cycle color theme (saved to config) |
+| `H` | switch host (ssh picker; saved as the new default) |
 | `?` | help · `q` quit |
 
 Theme and the default ssh host are persisted to `~/.config/dtop/config`.

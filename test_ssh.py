@@ -350,6 +350,86 @@ def t_e2e_fake_ssh():
         assert "canary log line" in plain, "remote logs not fetched"
 check("e2e_fake_ssh_selftest", t_e2e_fake_ssh)
 
+
+# 13. in-TUI host picker (H): navigate + select sets a switchhost request
+def t_hostpick():
+    reset_globals()
+    orig_entries = dtop.ssh_config_entries
+    orig_logs = dtop.get_logs
+    dtop.ssh_config_entries = lambda path=None: [
+        ("srv1", {"hostname": "10.0.0.1"}), ("srv2", {})]
+    dtop.get_logs = lambda *a, **k: ["log"]
+    try:
+        app = dtop.App(dtop.Model())
+        app.handle("H")
+        assert app.mode == "hostpick", app.mode
+        assert app.host_options[0][1] == []
+        assert app.host_sel == 0  # local is current (SSH_DESTS empty)
+        scr = app.render(120, 40)
+        joined = "\n".join("".join(row) for row in scr.ch)
+        assert "select host" in joined and "srv1" in joined, joined[-500:]
+        app.handle("j")
+        app.handle("j")
+        assert app.host_sel == 2
+        label = app.host_options[2][0]
+        app.handle("enter")
+        assert app.mode == "normal", app.mode
+        assert app.request == ("switchhost", ["srv2"], label), app.request
+        # reopening with srv2 current preselects it; enter is a no-op
+        dtop.SSH_DESTS = ["srv2"]
+        app.request = None
+        app.handle("H")
+        assert app.host_options[app.host_sel][1] == ["srv2"], app.host_sel
+        app.handle("enter")
+        assert app.request is None, app.request
+        assert app.mode == "normal"
+    finally:
+        dtop.ssh_config_entries = orig_entries
+        dtop.get_logs = orig_logs
+        reset_globals()
+check("hostpick_in_tui", t_hostpick)
+
+
+# 14. explicit CLI dest missing from ssh_config still appears in picker
+def t_hostpick_extra_dest():
+    reset_globals()
+    orig_entries = dtop.ssh_config_entries
+    dtop.ssh_config_entries = lambda path=None: [("cfg1", {})]
+    dtop.SSH_DESTS = ["user@9.9.9.9:2222"]
+    try:
+        app = dtop.App(dtop.Model())
+        app.open_hostpick()
+        flat = [d for _, ds in app.host_options for d in ds]
+        assert "user@9.9.9.9:2222" in flat, app.host_options
+        assert app.host_options[app.host_sel][1] == ["user@9.9.9.9:2222"]
+    finally:
+        dtop.ssh_config_entries = orig_entries
+        reset_globals()
+check("hostpick_explicit_dest", t_hostpick_extra_dest)
+
+
+# 15. reset_data clears containers/host stats; _dest_active follows SSH_DESTS
+def t_reset_and_active():
+    reset_globals()
+    m = dtop.Model()
+    c = dtop.Container("abc123456789")
+    c.ssh_dest = "x"
+    m.conts[c.key] = c
+    m.order.append(c.key)
+    m._entry("x")
+    dtop.SSH_DESTS = ["x"]
+    assert dtop._dest_active("x")
+    assert not dtop._dest_active("y")
+    assert not dtop._dest_active(None)
+    m.reset_data()
+    assert not m.conts and not m.order and not m.host_stats
+    assert m.mem_pct == 0.0 and m.err == ""
+    dtop.SSH_DESTS = []
+    assert dtop._dest_active(None)
+    assert not dtop._dest_active("x")
+    reset_globals()
+check("reset_data_and_dest_active", t_reset_and_active)
+
 reset_globals()
 print()
 if fails:

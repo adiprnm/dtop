@@ -30,7 +30,7 @@ import tempfile
 import threading
 import collections
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 # demo mode: when True, all docker-backed helpers serve curated fake data
 DEMO = False
@@ -424,6 +424,14 @@ def key_dest(key):
     if "|" in key:
         return key.split("|", 1)[0] or None
     return None
+
+
+def _dest_active(ssh_dest):
+    """True if ssh_dest is in the currently configured destination set.
+    Collector threads for a previous host check this (under model.lock)
+    before applying results, so a late reply cannot resurrect containers
+    after an in-TUI host switch cleared the model."""
+    return ssh_dest in (SSH_DESTS or [None])
 
 
 def _dedupe(items):
@@ -1134,6 +1142,32 @@ class Model:
             return e["ncpu"]
         return self.ncpu
 
+    def reset_data(self):
+        """Clear all collected data (used when switching hosts)."""
+        with self.lock:
+            self.conts.clear()
+            self.order.clear()
+            self.host_stats.clear()
+            self.errs.clear()
+            self.err = ""
+            self.active_dest = None
+            self.docker_ver = ""
+            self.host = ""
+            self.n_images = 0
+            self.ncpu = os.cpu_count() or 1
+            self.cpu_total = 0.0
+            self.cpu_cores = []
+            self.cpu_h = collections.deque(maxlen=HIST)
+            self.mem_total = 0
+            self.mem_used = 0
+            self.mem_pct = 0.0
+            self.mem_h = collections.deque(maxlen=HIST)
+            self.swap_total = 0
+            self.swap_used = 0
+            self.load = (0.0, 0.0, 0.0)
+            self._prev_cpu = None
+            self._prev_cores = None
+
 
 # ----------------------------------------------------------------------------
 # Collectors (threads)
@@ -1163,7 +1197,9 @@ def ps_loop(model, stop, ssh_dest=None):
         rows, err = run_json_lines(wrap_docker(
             ["ps", "-a", "--no-trunc", "--format", "{{json .}}"], ssh_dest))
         with model.lock:
-            if err:
+            if not _dest_active(ssh_dest):
+                pass
+            elif err:
                 model.errs[ssh_dest or ""] = err
                 if len(SSH_DESTS) <= 1:
                     model.err = err
@@ -1216,6 +1252,8 @@ def stats_loop(model, stop, ssh_dest=None):
         now = time.time()
         if rows is not None:
             with model.lock:
+                if not _dest_active(ssh_dest):
+                    rows = []
                 for r in rows:
                     cid = r.get("ID", "")[:12]
                     if not cid:
@@ -1260,17 +1298,18 @@ def meta_loop(model, stop, ssh_dest=None):
         except Exception:
             nimg = 0
         with model.lock:
-            e = model._entry(ssh_dest)
-            e["docker_ver"] = ver
-            e["n_images"] = nimg
-            if not ssh_dest:
-                # local hostname; remote hostnames arrive via update_host
-                e["hostname"] = (os.uname().nodename
-                                 if hasattr(os, "uname") else "")
-            if len(SSH_DESTS) <= 1:
-                model.docker_ver = e["docker_ver"]
-                model.n_images = e["n_images"]
-                model.host = e["hostname"]
+            if _dest_active(ssh_dest):
+                e = model._entry(ssh_dest)
+                e["docker_ver"] = ver
+                e["n_images"] = nimg
+                if not ssh_dest:
+                    # local hostname; remote hostnames arrive via update_host
+                    e["hostname"] = (os.uname().nodename
+                                     if hasattr(os, "uname") else "")
+                if len(SSH_DESTS) <= 1:
+                    model.docker_ver = e["docker_ver"]
+                    model.n_images = e["n_images"]
+                    model.host = e["hostname"]
         stop.wait(10.0)
 
 
@@ -1352,6 +1391,8 @@ def update_host(model):
         parsed = parse_host_text(fetch_host_text(dest))
         total, cores, mem = parsed["total"], parsed["cores"], parsed["mem"]
         with model.lock:
+            if dest not in (SSH_DESTS or [None]):
+                continue
             e = model._entry(dest)
             if parsed["hostname"]:
                 e["hostname"] = parsed["hostname"]
@@ -1708,7 +1749,7 @@ class App:
         self.reverse = True
         self.show_all = True
         self.filter = ""
-        self.mode = "normal"   # normal | filter | confirm | logs | inspect | help
+        self.mode = "normal"   # normal | filter | confirm | logs | inspect | help | hostpick
         self.confirm = None    # (action, cid, name, ssh_dest)
         self.overlay_lines = []
         self.overlay_off = 0
@@ -1736,8 +1777,11 @@ class App:
         self.fs_sel = 0
         self.fs_off = 0
         self.fs_err = ""
+        # host picker (H) state
+        self.host_options = []   # [(label, [dests])]
+        self.host_sel = 0
         # request for the main loop to perform a terminal-suspending action
-        self.request = None      # ("shell", cid, name) etc.
+        self.request = None      # ("shell", cid, name, ssh_dest) | ("switchhost", dests, label)
 
     def ensure_panel_logs(self, cid, tail=200, interval=2.0, ssh_dest=None):
         """Kick off a background log fetch for cid if stale/missing."""
@@ -1812,6 +1856,9 @@ class App:
         if self.mode == "files":
             self._handle_files(key)
             return True
+        if self.mode == "hostpick":
+            self._handle_hostpick(key)
+            return True
         if self.mode in ("logs", "inspect", "help", "net"):
             self._handle_overlay(key)
             return True
@@ -1878,11 +1925,65 @@ class App:
                 self.request = ("shell", c.id, c.name, c.ssh_dest)
             elif c:
                 self.set_toast("shell: container not running", Theme.warn)
+        elif key == "H":
+            self.open_hostpick()
         elif key == "?":
             self.mode = "help"
         elif key in ("S", "T", "R", "P", "K", "D"):
             self._action_key(key)
         return True
+
+    # -- host picker (H) ------------------------------------------------
+    def open_hostpick(self):
+        if DEMO:
+            self.set_toast("host switch disabled in demo mode", Theme.warn)
+            return
+        entries = ssh_config_entries()
+        options = build_host_options(entries)
+        known = {d for _, ds in options for d in ds}
+        extra = [d for d in SSH_DESTS if d not in known]
+        if extra:
+            # hosts given explicitly on the CLI may not be in ssh_config
+            all_dests = [a for a, _ in entries]
+            pos = next((i for i, (_, ds) in enumerate(options)
+                        if ds == all_dests and len(all_dests) > 1),
+                       len(options))
+            for d in extra:
+                options.insert(pos, (ssh_dest_label(d), [d]))
+                pos += 1
+        self.host_options = options
+        self.host_sel = 0
+        for i, (_, ds) in enumerate(options):
+            if list(ds) == list(SSH_DESTS):
+                self.host_sel = i
+                break
+        self.mode = "hostpick"
+
+    def _handle_hostpick(self, key):
+        n = len(self.host_options)
+        if key in ("esc", "q"):
+            self.mode = "normal"
+        elif key in ("up", "k"):
+            self.host_sel = max(0, self.host_sel - 1)
+        elif key in ("down", "j"):
+            self.host_sel = min(n - 1, self.host_sel + 1) if n else 0
+        elif key == "pgup":
+            self.host_sel = max(0, self.host_sel - 10)
+        elif key == "pgdn":
+            self.host_sel = min(n - 1, self.host_sel + 10) if n else 0
+        elif key in ("home", "g"):
+            self.host_sel = 0
+        elif key in ("end", "G"):
+            self.host_sel = max(0, n - 1)
+        elif len(key) == 1 and key.isdigit() and 1 <= int(key) <= n:
+            self.host_sel = int(key) - 1
+        elif key == "enter" and n:
+            label, dests = self.host_options[self.host_sel]
+            self.mode = "normal"
+            if list(dests) == list(SSH_DESTS):
+                self.set_toast(f"already on {label}", Theme.info)
+            else:
+                self.request = ("switchhost", list(dests), label)
 
     # -- filesystem browser ---------------------------------------------
     def open_files(self, c):
@@ -2054,7 +2155,7 @@ class App:
         if logs_h:
             self._draw_logs_panel(scr, 0, main_y + main_h, w, logs_h)
         self._draw_footer(scr, w, h)
-        if self.mode in ("logs", "inspect", "help", "net"):
+        if self.mode in ("logs", "inspect", "help", "net", "hostpick"):
             self._draw_overlay(scr, w, h)
         if self.mode == "files":
             self._draw_files(scr, w, h)
@@ -2378,7 +2479,7 @@ class App:
             scr.cell(1 + 9 + len(self.filter), y, "█", Theme.accent)
             return
         keys = ("↑↓ nav  o sort  / filter  l logs  s shell  f files  "
-                "n net  i inspect  S/T/R/P/K/D actions  t theme  "
+                "n net  i inspect  S/T/R/P/K/D actions  t theme  H host  "
                 "? help  q quit")
         scr.put(1, y, keys[:w - 2], Theme.dim)
 
@@ -2392,6 +2493,33 @@ class App:
             oh = h - oy * 2
             scr.clear_region(ox, oy, ow, oh, BG)
             self._draw_help(scr, ox, oy, ow, oh)
+            return
+        if self.mode == "hostpick":
+            bw = max(24, min(78, w - 4))
+            bh = min(max(7, h - 2), len(self.host_options) + 5)
+            bx = max(0, (w - bw) // 2)
+            by = max(0, (h - bh) // 2)
+            scr.clear_region(bx, by, bw, bh, BG)
+            draw_box(scr, bx, by, bw, bh, "select host (ssh)",
+                     color=Theme.box_hi, tcolor=Theme.c_proc,
+                     right="esc cancel")
+            scr.put(bx + 2, by + 1, "hosts from ~/.ssh/config", Theme.dim)
+            for j, (label, dests) in enumerate(self.host_options):
+                ly = by + 3 + j
+                if ly >= by + bh - 2:
+                    break
+                cur = list(dests) == list(SSH_DESTS)
+                text = ("● " if cur else "  ") + label
+                if j == self.host_sel:
+                    scr.fill_bg(bx + 1, ly, bw - 2, 1, Theme.sel_bg)
+                    scr.put(bx + 2, ly, "▶ " + text[:bw - 6],
+                            Theme.sel_fg, Theme.sel_bg, attr=1)
+                else:
+                    scr.put(bx + 2, ly, "  " + text[:bw - 6],
+                            Theme.accent if cur else Theme.fg)
+            scr.put(bx + 2, by + bh - 2,
+                    "↑↓ select · enter switch & save default · q cancel"[:bw - 4],
+                    Theme.dim)
             return
         # large, bottom-docked window (logs/inspect/net)
         ox = max(2, w // 24)
@@ -2529,6 +2657,7 @@ class App:
             ("  K", "kill container (confirm)"),
             ("  D", "remove -f container (confirm)"),
             ("Other", ""),
+            ("  H", "switch host (ssh picker, saved as default)"),
             ("  t", "cycle color theme (saved to config)"),
             ("  ?", "this help"),
             ("  q", "quit"),
@@ -3126,20 +3255,75 @@ def main():
                     break
             if not running:
                 break
-            # terminal-suspending requests (e.g. shell into a container)
+            # terminal-suspending requests (shell into a container,
+            # switching hosts)
             if app.request:
-                kind, cid, name, ssh_dest = \
-                    (list(app.request) + [None])[:4]
+                req = app.request
                 app.request = None
-                if kind == "shell" and DEMO:
+                if req[0] == "shell" and DEMO:
                     app.set_toast("shell disabled in demo mode", Theme.warn)
-                elif kind == "shell":
+                elif req[0] == "shell":
+                    cid, name, ssh_dest = (list(req[1:])
+                                           + [None, None, None])[:3]
                     run_interactive_shell(fd, old, cid, name, ssh_dest)
                     prev_screen = None
                     bg = Theme.bg
                     sys.stdout.write(f"{CSI}48;2;{bg[0]};{bg[1]};{bg[2]}m"
                                      + CLEAR)
                     app.set_toast(f"exited shell: {name}", Theme.accent)
+                elif req[0] == "switchhost" and not DEMO:
+                    new_dests = list(req[1]) if len(req) > 1 else []
+                    label = req[2] if len(req) > 2 else "local"
+                    # suspend the TUI so ssh password/host-key prompts
+                    # during preflight work in a cooked terminal
+                    sys.stdout.write(RESET + CUR_SHOW + ALT_OFF)
+                    sys.stdout.flush()
+                    try:
+                        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+                    except Exception:
+                        pass
+                    os.system("clear")
+                    where = ", ".join(new_dests) if new_dests \
+                        else "local machine"
+                    print(f"\x1b[1;36m▟▙ dtop\x1b[0m  switching to "
+                          f"{where} ...\n")
+                    reachable = (preflight_dests(new_dests)
+                                 if new_dests else [])
+                    switched = not new_dests or bool(reachable)
+                    if not switched:
+                        print("dtop: connection failed, "
+                              "keeping the current host")
+                        try:
+                            input("press enter to return\u2026")
+                        except EOFError:
+                            pass
+                    try:
+                        tty.setraw(fd)
+                    except Exception:
+                        pass
+                    sys.stdout.write(ALT_ON + CUR_HIDE)
+                    sys.stdout.flush()
+                    prev_screen = None
+                    if switched:
+                        stop.set()
+                        SSH_DESTS = reachable if new_dests else []
+                        model.reset_data()
+                        save_config(
+                            Theme.name,
+                            ssh=(",".join(SSH_DESTS) if SSH_DESTS
+                                 else "local"))
+                        stop = start_threads(model)
+                        app = App(model)
+                        note = label
+                        if new_dests and len(reachable) < len(new_dests):
+                            note += (f" ({len(reachable)}/{len(new_dests)}"
+                                     " reachable)")
+                        app.set_toast(f"host: {note}", Theme.ok)
+                    else:
+                        app.set_toast("host switch failed", Theme.bad)
+                    bg = Theme.bg
+                    sys.stdout.write(f"{CSI}48;2;{bg[0]};{bg[1]};{bg[2]}m"
+                                     + CLEAR)
             now = time.time()
             if resize_flag["v"]:
                 w, h = shutil_size()
