@@ -135,7 +135,14 @@ The first connection may prompt for a password/host key (before the TUI starts).
 | `S` `T` `R` `P` `K` `D` | start · stop · restart · pause/unpause · kill · remove |
 | `t` | cycle color theme (saved to config) |
 | `H` | switch host (ssh picker; saved as the new default) |
-| `?` | help · `q` quit |
+| `r` | refresh now (collectors + panel logs) |
+| `[` / `]` | previous / next sort field |
+| `y` / `Y` | copy container id / name (OSC 52 clipboard) |
+| `e` | shell into container (alias of `s`) |
+| `p` | pause / unpause (alias of `P`) |
+| `Space` | toggle all / running-only (alias of `a`) |
+| `Ctrl+L` | force redraw |
+| `?` | help · `q` / `Q` quit |
 
 Theme and the default ssh host are persisted to `~/.config/dtop/config`.
 

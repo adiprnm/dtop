@@ -13,6 +13,7 @@ Keys:
   Misc       : ? help    q quit
 """
 
+import base64
 import glob
 import os
 import re
@@ -30,7 +31,7 @@ import tempfile
 import threading
 import collections
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 
 # demo mode: when True, all docker-backed helpers serve curated fake data
 DEMO = False
@@ -1067,6 +1068,7 @@ class Model:
         self.host = ""
         self.n_images = 0
         self.err = ""
+        self.refresh_evt = threading.Event()
         self.host_stats = {}   # ssh dest ("" = local) -> per-host stats dict
         self.errs = {}         # ssh dest ("" = local) -> last collector error
         self.active_dest = None
@@ -1180,6 +1182,13 @@ class Model:
 # ----------------------------------------------------------------------------
 # Collectors (threads)
 # ----------------------------------------------------------------------------
+def _wait_poll(stop, refresh_evt, timeout):
+    if refresh_evt is None:
+        stop.wait(timeout)
+    elif refresh_evt.wait(timeout):
+        refresh_evt.clear()
+
+
 def run_json_lines(args):
     try:
         p = subprocess.run(args, capture_output=True, text=True, timeout=30,
@@ -1200,7 +1209,7 @@ def run_json_lines(args):
     return out, ""
 
 
-def ps_loop(model, stop, ssh_dest=None):
+def ps_loop(model, stop, ssh_dest=None, refresh_evt=None):
     while not stop.is_set():
         rows, err = run_json_lines(wrap_docker(
             ["ps", "-a", "--no-trunc", "--format", "{{json .}}"], ssh_dest))
@@ -1250,10 +1259,10 @@ def ps_loop(model, stop, ssh_dest=None):
                     if model.conts[key].ssh_dest == ssh_dest \
                             and key not in seen:
                         del model.conts[key]
-        stop.wait(2.0)
+        _wait_poll(stop, refresh_evt, 2.0)
 
 
-def stats_loop(model, stop, ssh_dest=None):
+def stats_loop(model, stop, ssh_dest=None, refresh_evt=None):
     while not stop.is_set():
         rows, err = run_json_lines(wrap_docker(
             ["stats", "--no-stream", "--format", "{{json .}}"], ssh_dest))
@@ -1284,7 +1293,7 @@ def stats_loop(model, stop, ssh_dest=None):
                     if c.ssh_dest == ssh_dest and key not in running_ids \
                             and c.state != "running":
                         c.cpu = 0.0
-        stop.wait(0.3)
+        _wait_poll(stop, refresh_evt, 0.3)
 
 
 def meta_loop(model, stop, ssh_dest=None):
@@ -1563,6 +1572,18 @@ def list_container_dir(cid, path, ssh_dest=None):
 
 def _shq(s):
     return "'" + s.replace("'", "'\\''") + "'"
+
+
+def copy_to_clipboard(text):
+    """OSC 52 clipboard write (works over ssh in supporting terminals).
+    Returns True if the escape was emitted."""
+    try:
+        payload = base64.b64encode(text.encode("utf-8")).decode("ascii")
+        sys.stdout.write("\x1b]52;c;" + payload + "\x07")
+        sys.stdout.flush()
+        return True
+    except Exception:
+        return False
 
 
 def _norm_path(base, name):
@@ -1874,7 +1895,7 @@ class App:
 
     def _handle_normal(self, key):
         n = len(self.visible)
-        if key in ("q",):
+        if key in ("q", "Q"):
             return False
         elif key in ("up", "k"):
             self.sel = max(0, self.sel - 1)
@@ -1892,10 +1913,36 @@ class App:
             self.sort_i = (self.sort_i + 1) % len(SORT_FIELDS)
         elif key == "O":
             self.reverse = not self.reverse
+        elif key == "]":
+            self.sort_i = (self.sort_i + 1) % len(SORT_FIELDS)
+        elif key == "[":
+            self.sort_i = (self.sort_i - 1) % len(SORT_FIELDS)
         elif key == "t":
             self.cycle_theme(1)
-        elif key == "a":
+        elif key in ("a", " "):
             self.show_all = not self.show_all
+        elif key == "r":
+            if DEMO:
+                self.set_toast("refresh: demo mode", Theme.info)
+            else:
+                self.model.refresh_evt.set()
+                c = self.selected()
+                if c is not None:
+                    with self.log_lock:
+                        self.log_fetch_t[c.key] = 0
+                self.force_redraw = True
+                self.set_toast("refreshing\u2026", Theme.info)
+        elif key in ("y", "Y"):
+            c = self.selected()
+            if c is not None:
+                text = c.id if key == "y" else c.name
+                what = "id" if key == "y" else "name"
+                if copy_to_clipboard(text):
+                    self.set_toast(f"copied {what}: {text}", Theme.ok)
+                else:
+                    self.set_toast("clipboard unavailable", Theme.bad)
+        elif key == "\x0c":  # Ctrl+L
+            self.force_redraw = True
         elif key == "/":
             self.mode = "filter"
         elif key in ("l", "enter"):
@@ -1927,7 +1974,7 @@ class App:
             c = self.selected()
             if c:
                 self.open_files(c)
-        elif key == "s":
+        elif key in ("s", "e"):
             c = self.selected()
             if c and c.state == "running":
                 self.request = ("shell", c.id, c.name, c.ssh_dest)
@@ -1937,6 +1984,8 @@ class App:
             self.open_hostpick()
         elif key == "?":
             self.mode = "help"
+        elif key == "p":
+            self._action_key("P")
         elif key in ("S", "T", "R", "P", "K", "D"):
             self._action_key(key)
         return True
@@ -2486,9 +2535,9 @@ class App:
             scr.put(1, y, f" filter: {self.filter}", Theme.accent, attr=1)
             scr.cell(1 + 9 + len(self.filter), y, "█", Theme.accent)
             return
-        keys = ("↑↓ nav  o sort  / filter  l logs  s shell  f files  "
-                "n net  i inspect  S/T/R/P/K/D actions  t theme  H host  "
-                "? help  q quit")
+        keys = ("↑↓ nav  o/[ ] sort  / filter  l logs  s/e shell  f files  "
+                "n net  i inspect  r refresh  y yank  S/T/R/P/K/D acts  "
+                "t theme  H host  ? help  q quit")
         scr.put(1, y, keys[:w - 2], Theme.dim)
 
     def _draw_overlay(self, scr, w, h):
@@ -2664,6 +2713,14 @@ class App:
             ("  P", "pause / unpause toggle"),
             ("  K", "kill container (confirm)"),
             ("  D", "remove -f container (confirm)"),
+            ("Hotkeys", ""),
+            ("  r", "refresh now (collectors + panel logs)"),
+            ("  [ / ]", "previous / next sort field"),
+            ("  y / Y", "copy container id / name (OSC 52 clipboard)"),
+            ("  e", "shell into container (alias of s)"),
+            ("  p", "pause / unpause (alias of P)"),
+            ("  Space", "toggle all / running-only (alias of a)"),
+            ("  Ctrl+L", "force redraw"),
             ("Other", ""),
             ("  H", "switch host (ssh picker, saved as default)"),
             ("  t", "cycle color theme (saved to config)"),
@@ -2710,9 +2767,11 @@ def start_threads(model):
                               daemon=True)]
     for dest in (list(SSH_DESTS) if SSH_DESTS else [None]):
         threads += [
-            threading.Thread(target=ps_loop, args=(model, stop, dest),
+            threading.Thread(target=ps_loop,
+                             args=(model, stop, dest, model.refresh_evt),
                              daemon=True),
-            threading.Thread(target=stats_loop, args=(model, stop, dest),
+            threading.Thread(target=stats_loop,
+                             args=(model, stop, dest, model.refresh_evt),
                              daemon=True),
             threading.Thread(target=meta_loop, args=(model, stop, dest),
                              daemon=True),

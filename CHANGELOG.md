@@ -3,6 +3,15 @@
 All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.4.0] - 2026-12-15
+
+### Added
+- Hotkeys: `r` refresh now (wakes the collector threads and refetches
+  panel logs), `[`/`]` previous/next sort field, `y`/`Y` yank/copy
+  container id/name via OSC 52, `e` shell alias, `p` pause/unpause
+  alias, `Space` toggle all/running-only alias, `Ctrl+L` force
+  redraw, `Q` quit alias. Documented in the in-app help (`?`).
+
 ## [0.3.1] - 2026-12-15
 
 ### Fixed

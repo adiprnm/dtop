@@ -2,6 +2,7 @@
 """Tests for dtop's ssh remote support. Hermetic: no real ssh/docker
 servers are contacted (the integration test uses fake ssh/docker shims
 on PATH that execute locally)."""
+import io
 import os
 import re
 import subprocess
@@ -436,6 +437,73 @@ def t_reset_and_active():
     assert not dtop._dest_active("x")
     reset_globals()
 check("reset_data_and_dest_active", t_reset_and_active)
+
+
+# 16. extra hotkeys: Space/a toggle, [ ] sort, r refresh, y yank, e/p aliases
+def t_hotkeys():
+    reset_globals()
+    orig_action = dtop.docker_action
+    calls = []
+    dtop.docker_action = lambda *a, **k: calls.append(a)
+    try:
+        m = dtop.Model()
+        run = dtop.Container("abc123456789")
+        run.name = "runner"
+        run.state = "running"
+        dead = dtop.Container("def456789012")
+        dead.name = "stopper"
+        dead.state = "exited"
+        for c in (run, dead):
+            m.conts[c.id] = c
+            m.order.append(c.id)
+        app = dtop.App(m)
+        app.compute_visible()
+        assert len(app.visible) == 2
+        app.handle(" ")
+        app.compute_visible()
+        assert len(app.visible) == 1 and app.visible[0].id == run.id
+        app.handle("a")
+        app.compute_visible()
+        assert len(app.visible) == 2
+        # sort prev/next with wraparound
+        assert app.sort_i == 0
+        app.handle("]")
+        assert app.sort_i == 1
+        app.handle("[")
+        app.handle("[")
+        assert app.sort_i == len(dtop.SORT_FIELDS) - 1
+        app.handle("]")
+        assert app.sort_i == 0
+        # refresh wakes the collectors
+        app.handle("r")
+        assert m.refresh_evt.is_set()
+        m.refresh_evt.clear()
+        # select the running container for yank/shell/pause checks
+        app.compute_visible()
+        app.sel = [c.id for c in app.visible].index(run.id)
+        buf = io.StringIO()
+        old_out = sys.stdout
+        sys.stdout = buf
+        try:
+            app.handle("y")
+        finally:
+            sys.stdout = old_out
+        expect = "\x1b]52;c;" + dtop.base64.b64encode(
+            b"abc123456789").decode() + "\x07"
+        assert expect in buf.getvalue(), repr(buf.getvalue())
+        app.handle("e")
+        assert app.request == ("shell", run.id, run.name, None), app.request
+        app.request = None
+        app.handle("p")
+        assert calls and calls[-1][0] == "pause", calls
+        app.force_redraw = False
+        app.handle("\x0c")
+        assert app.force_redraw is True
+        assert app.handle("Q") is False
+    finally:
+        dtop.docker_action = orig_action
+        reset_globals()
+check("extra_hotkeys", t_hotkeys)
 
 reset_globals()
 print()
