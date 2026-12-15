@@ -125,7 +125,7 @@ The first connection may prompt for a password/host key (before the TUI starts).
 | `↑`/`k` `↓`/`j` | move selection |
 | `PgUp`/`PgDn`, `Home`/`g`, `End`/`G` | jump |
 | `o` / `O` | cycle sort field / reverse order |
-| `a` | toggle all / running-only |
+| `a` | toggle all / running-only (default: running-only; choice saved) |
 | `/` | filter by name / image / project / host |
 | `l` / `Enter` | full log view (`w` wrap, `←`/`→` scroll, `r` refresh) |
 | `i` | inspect (`docker inspect` JSON) |
@@ -144,7 +144,7 @@ The first connection may prompt for a password/host key (before the TUI starts).
 | `Ctrl+L` | force redraw |
 | `?` | help · `q` / `Q` quit |
 
-Theme and the default ssh host are persisted to `~/.config/dtop/config`.
+Theme, the default ssh host, and the all/running-only view (`show_all=0|1`, default running-only) are persisted to `~/.config/dtop/config`.
 
 ## How it works
 

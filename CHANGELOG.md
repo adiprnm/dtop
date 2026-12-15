@@ -3,6 +3,13 @@
 All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.4.1] - 2026-12-15
+
+### Changed
+- Default container view is now running-only. The `a`/`Space` toggle
+  persists `show_all=0|1` in `~/.config/dtop/config`, so the chosen
+  view is remembered across launches (theme/host saves preserve it).
+
 ## [0.4.0] - 2026-12-15
 
 ### Added

@@ -457,6 +457,7 @@ def t_hotkeys():
             m.conts[c.id] = c
             m.order.append(c.id)
         app = dtop.App(m)
+        app.show_all = True  # this check starts from the all-containers view
         app.compute_visible()
         assert len(app.visible) == 2
         app.handle(" ")
@@ -504,6 +505,34 @@ def t_hotkeys():
         dtop.docker_action = orig_action
         reset_globals()
 check("extra_hotkeys", t_hotkeys)
+
+
+# 17. default view is running-only; the a/Space toggle persists show_all
+def t_show_all_default():
+    reset_globals()
+    orig_load = dtop.load_config_values
+    orig_save = dtop.save_config
+    captured = {}
+    try:
+        dtop.load_config_values = lambda: {}
+        app = dtop.App(dtop.Model())
+        assert app.show_all is False
+        dtop.load_config_values = lambda: {"show_all": "1"}
+        app = dtop.App(dtop.Model())
+        assert app.show_all is True
+        dtop.load_config_values = lambda: {"show_all": "0"}
+        app = dtop.App(dtop.Model())
+        assert app.show_all is False
+        dtop.save_config = lambda **k: captured.update(k)
+        app.handle("a")
+        assert app.show_all is True and captured.get("show_all") == "1", captured
+        app.handle(" ")
+        assert app.show_all is False and captured.get("show_all") == "0", captured
+    finally:
+        dtop.load_config_values = orig_load
+        dtop.save_config = orig_save
+        reset_globals()
+check("show_all_default_persisted", t_show_all_default)
 
 reset_globals()
 print()

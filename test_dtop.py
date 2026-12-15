@@ -51,6 +51,7 @@ model.swap_used = 0
 model.load = (1.2, 1.0, 0.9)
 
 app = dtop.App(model)
+app.show_all = True  # fixture covers all states; default is running-only
 fails = []
 
 

@@ -31,7 +31,7 @@ import tempfile
 import threading
 import collections
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 # demo mode: when True, all docker-backed helpers serve curated fake data
 DEMO = False
@@ -248,7 +248,7 @@ def load_config():
     return load_config_values().get("theme")
 
 
-def save_config(theme=None, ssh=None):
+def save_config(theme=None, ssh=None, show_all=None):
     # ssh=None leaves any saved ssh default untouched (theme cycling
     # must not wipe the host chosen in the ssh picker).
     values = load_config_values()
@@ -256,6 +256,8 @@ def save_config(theme=None, ssh=None):
         values["theme"] = theme
     if ssh is not None:
         values["ssh"] = ssh
+    if show_all is not None:
+        values["show_all"] = show_all
     try:
         os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
         with open(CONFIG_PATH, "w") as f:
@@ -263,6 +265,8 @@ def save_config(theme=None, ssh=None):
                 f.write(f"theme={values['theme']}\n")
             if "ssh" in values:
                 f.write(f"ssh={values['ssh']}\n")
+            if "show_all" in values:
+                f.write(f"show_all={values['show_all']}\n")
     except OSError:
         pass
 
@@ -1776,7 +1780,9 @@ class App:
         self.top = 0            # scroll offset for table
         self.sort_i = 0
         self.reverse = True
-        self.show_all = True
+        # default: running containers only (show_all=1 in config to
+        # remember the all-containers view across launches)
+        self.show_all = load_config_values().get("show_all") == "1"
         self.filter = ""
         self.mode = "normal"   # normal | filter | confirm | logs | inspect | help | hostpick
         self.confirm = None    # (action, cid, name, ssh_dest)
@@ -1921,6 +1927,7 @@ class App:
             self.cycle_theme(1)
         elif key in ("a", " "):
             self.show_all = not self.show_all
+            save_config(show_all="1" if self.show_all else "0")
         elif key == "r":
             if DEMO:
                 self.set_toast("refresh: demo mode", Theme.info)
