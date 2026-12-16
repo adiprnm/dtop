@@ -31,7 +31,7 @@ import tempfile
 import threading
 import collections
 
-__version__ = "0.4.1"
+__version__ = "0.5.0"
 
 # demo mode: when True, all docker-backed helpers serve curated fake data
 DEMO = False
@@ -784,14 +784,18 @@ def draw_box(scr, x, y, w, h, title="", color=None, tcolor=None,
     for j in range(1, h - 1):
         scr.cell(x, y + j, BOX["v"], color)
         scr.cell(x + w - 1, y + j, BOX["v"], color)
-    if title:
-        t = f" {title} "
-        scr.put(x + 2, y, t[:max(0, w - 4)], tcolor, attr=1)
+    # the right-hand label is placed first so the title can be trimmed
+    # around it instead of being overwritten on narrow terminals
+    title_max = w - 4
     if right:
         rt = f" {right} "
         rx = x + w - 2 - len(rt)
         if rx > x + 2:
             scr.put(rx, y, rt, Theme.dim)
+            title_max = rx - (x + 2) - 1
+    if title and title_max > 0:
+        t = f" {title} "
+        scr.put(x + 2, y, t[:title_max], tcolor, attr=1)
 
 
 # braille dot bit values, columns: left rows 1,2,3,7 ; right rows 4,5,6,8
@@ -923,6 +927,16 @@ def clean_line(s):
     output can't corrupt the screen buffer or spill past a panel."""
     s = _ANSI_RE.sub('', s).expandtabs(4)
     return ''.join(ch if ch >= ' ' else ' ' for ch in s)
+
+
+def clip_name(name, w):
+    """Fit a container name into w columns, marking truncation with an
+    ellipsis so a long name can't eat the table on a narrow terminal."""
+    if w <= 0:
+        return ""
+    if len(name) <= w:
+        return name
+    return name[:max(0, w - 1)] + "…"
 
 
 # ranges of Unicode code points rendered two terminal columns wide
@@ -1990,6 +2004,7 @@ class App:
         elif key == "H":
             self.open_hostpick()
         elif key == "?":
+            self.overlay_off = 0
             self.mode = "help"
         elif key == "p":
             self._action_key("P")
@@ -2232,27 +2247,63 @@ class App:
         scr.put(1, 0, "▟▙ dtop", Theme.title, attr=1)
         running = sum(1 for c in m.snapshot() if c.state == "running")
         total = len(m.snapshot())
-        info = f"docker {m.docker_ver}  {m.host}"
-        if SSH_DESTS and not DEMO:
+        # right side is laid out first (clock, then theme, then error) so the
+        # info text on the left knows exactly how much room it has
+        clk = time.strftime("%H:%M:%S")
+        scr.put(w - len(clk) - 1, 0, clk, Theme.accent, attr=1)
+        end = w - len(clk) - 2              # last usable column for the left
+        thm = f"◈ {Theme.name}"
+        tx = w - len(clk) - 2 - len(thm)
+        # drop the theme badge before it squeezes the host name off the bar
+        if tx > 14 and tx - 11 >= 20:
+            scr.put(tx, 0, thm, Theme.c_proc)
+            end = tx - 2
+        if m.err:
+            e = f"⚠ {m.err}"
+            room = end - 12
+            if room >= 6:
+                if len(e) > room:
+                    e = e[:room - 1] + "…"
+                scr.put(end - len(e), 0, e, Theme.bad)
+                end -= len(e) + 1
+        bits_full = []
+        if w >= 96:
+            bits_full.append(f"docker {m.docker_ver}")
+        if m.host:
+            bits_full.append(m.host)
+        if SSH_DESTS and not DEMO and w >= 96:
             where = m.active_dest or (SSH_DESTS[0] if len(SSH_DESTS) == 1
                                       else "")
             if where:
-                info += f"  via ssh {ssh_dest_label(where)}"
+                bits_full.append(f"via ssh {ssh_dest_label(where)}")
             if len(SSH_DESTS) > 1:
-                info += f" ({len(SSH_DESTS)} hosts)"
-        scr.put(11, 0, info, Theme.dim)
-        stat = f"containers {running}/{total}  images {m.n_images}"
-        scr.put(11 + len(info) + 2, 0, stat, Theme.hdr)
-        clk = time.strftime("%H:%M:%S")
-        scr.put(w - len(clk) - 1, 0, clk, Theme.accent, attr=1)
-        thm = f"◈ {Theme.name}"
-        tx = w - len(clk) - 3 - len(thm)
-        scr.put(tx, 0, thm, Theme.c_proc)
-        if m.err:
-            e = f"⚠ {m.err}"[:max(0, tx - 12)]
-            scr.put(tx - 2 - len(e), 0, e, Theme.bad)
+                bits_full.append(f"{len(SSH_DESTS)} hosts")
+        bits_full.append(f"containers {running}/{total}")
+        if w >= 110:
+            bits_full.append(f"images {m.n_images}")
+        # progressively shorter versions, first one that fits wins
+        count = f"containers {running}/{total}"
+        cands = ["  ".join(bits_full)]
+        if m.host:
+            cands.append(f"{m.host}  {count}")
+            cands.append(f"{m.host}  {running}/{total}")
+        else:
+            cands.append(count)
+        cands.append(m.host or f"{running}/{total}")
+        avail = end - 11
+        if avail >= 8:                    # below this it's just noise
+            info = next((c for c in cands if len(c) <= avail), None)
+            if info is None:
+                info = m.host or f"{running}/{total}"
+                info = info[:avail - 1] + "…"
+            scr.put(11, 0, info, Theme.dim)
 
     def _draw_host(self, scr, x, y, w, h):
+        if w < 80:
+            # phone / narrow terminal: one stacked box reads better than two
+            # cramped ones side by side
+            self._draw_host_compact(scr, x, y, w, h)
+            return
         m = self.model
         cpu_w = int(w * 0.6)
         mem_w = w - cpu_w
@@ -2264,9 +2315,9 @@ class App:
         inner_w = cpu_w - 4
         # per-core mini bars on left, graph on right
         cores = m.cpu_cores
-        ncols = 2 if len(cores) > 4 else 1
-        core_area = min(len(cores), (h - 2) * ncols)
         label_w = 16
+        ncols = 2 if (len(cores) > 4 and inner_w >= 44) else 1
+        core_area = min(len(cores), (h - 2) * ncols)
         for idx in range(core_area):
             col = idx % ncols
             row = idx // ncols
@@ -2280,9 +2331,9 @@ class App:
             scr.put(cx + 12, cy, f"{cores[idx]:3.0f}%",
                     gradient(frac))
         # big cpu graph on the right portion
-        gx = inner_x + ncols * (label_w + 8)
+        gx = inner_x + (ncols * (label_w + 8) if ncols > 1 else label_w)
         gw = x + cpu_w - 2 - gx
-        if gw > 8:
+        if gw >= 10:
             braille_graph(scr, gx, y + 1, gw, h - 2, m.cpu_h, 100.0,
                           Theme.g_cpu)
         scr.reset_clip()
@@ -2307,11 +2358,46 @@ class App:
             braille_graph(scr, ix, y + 3, iw, h - 4, m.mem_h, 100.0, Theme.g_mem)
         scr.reset_clip()
 
+    def _draw_host_compact(self, scr, x, y, w, h):
+        """Narrow-terminal host box: stacked meters + full-width cpu graph."""
+        m = self.model
+        draw_box(scr, x, y, w, h, "system", tcolor=Theme.c_cpu,
+                 right=f"load {m.load[0]:.2f}")
+        scr.set_clip(x + 1, y + 1, w - 2, h - 2)
+        ix = x + 2
+        iw = w - 4
+        meter_w = max(4, iw - 10)          # "CPU " + meter + " 100.0%"
+        rows = [("CPU", m.cpu_total / 100.0, Theme.g_cpu, m.cpu_total),
+                ("RAM", m.mem_pct / 100.0, Theme.g_mem, m.mem_pct)]
+        if m.swap_total:
+            sp = 100.0 * m.swap_used / m.swap_total
+            rows.append(("SWP", sp / 100.0, Theme.g_mem, sp))
+        yy = y + 1
+        for lbl, frac, stops, pct in rows:
+            if yy > y + h - 2:
+                break
+            scr.put(ix, yy, lbl, Theme.hdr)
+            meter(scr, ix + 4, yy, meter_w, frac, stops)
+            scr.put(ix + 5 + meter_w, yy, f"{pct:5.1f}%",
+                    gradient(frac, stops))
+            yy += 1
+        body = y + h - 1 - yy
+        if body >= 2:
+            braille_graph(scr, ix, yy, iw, body, m.cpu_h, 100.0,
+                          Theme.g_cpu)
+        scr.reset_clip()
+
     def _draw_table(self, scr, x, y, w, h):
-        title = f"containers  sort:{SORT_FIELDS[self.sort_i][0]}"
-        title += "▼" if self.reverse else "▲"
-        if not self.show_all:
-            title += " [running]"
+        arrow = "▼" if self.reverse else "▲"
+        field = SORT_FIELDS[self.sort_i][0]
+        if w >= 52:
+            title = f"containers  sort:{field}{arrow}"
+            if not self.show_all:
+                title += " [running]"
+        else:
+            title = f"ctr  {field}{arrow}"
+            if not self.show_all:
+                title += " run"
         if self.filter:
             title += f" /{self.filter}"
         draw_box(scr, x, y, w, h, title, tcolor=Theme.c_proc,
@@ -2319,19 +2405,28 @@ class App:
         scr.set_clip(x + 1, y + 1, w - 2, h - 2)
         ix = x + 1
         iw = w - 2
-        rows_h = h - 3
+        rows_h = max(1, h - 4)     # h-2 inner rows minus header + separator
         hy = y + 1
         cx = ix + 1              # state dot
         name_x = cx + 2         # name start
         ncpu = self.model.ncpu
 
-        # right-aligned columns (label, width); dropped as width shrinks.
-        # CPU%/MEM% become gradient meter+value bars when there's room.
+        # right-aligned columns (label, width), kept by priority as the
+        # terminal narrows. Container memory usage is the number people watch
+        # most, so its column survives down to the smallest layout; CPU%/MEM%
+        # become gradient meter+value bars when there's room.
+        gap = 1
         meter_cols = iw > 62
-        cw = 12 if meter_cols else 6
+        cw = 12 if meter_cols else 5
+        mem_w = 10 if meter_cols else 7
+
+        def _cols_w(cols):
+            return sum(wd for _, wd in cols) + gap * (len(cols) - 1)
+
         rcols = [("CPU%", cw), ("MEM%", cw)]
-        if iw > 78:
-            rcols.append(("MEM", 10))
+        # add MEM (absolute usage) as long as names keep >= 10 columns
+        if ix + iw - _cols_w(rcols + [("MEM", mem_w)]) - 2 - name_x >= 10:
+            rcols.append(("MEM", mem_w))
         if iw > 92:
             rcols.append(("NET↓", 10))
         if iw > 100:
@@ -2340,21 +2435,31 @@ class App:
             hw = max(6, min(18, max(
                 (len(c.host_label) for c in self.visible), default=4)))
             rcols.append(("HOST", hw))
-        gap = 1
-        rblock = sum(wd for _, wd in rcols) + gap * (len(rcols) - 1)
+        rblock = _cols_w(rcols)
         rx0 = ix + iw - rblock                  # first col of right block
         longest = max((len(c.name) for c in self.visible), default=8)
-        name_w = max(10, min(longest, 34))
-        graph_x = name_x + name_w + 1
-        graph_w = rx0 - 2 - graph_x
-        if graph_w < 6:                          # not worth a graph -> grow name
+        avail = max(0, rx0 - 2 - name_x)         # name + gap + sparkline
+        # cap the name so one long container name can't swallow the middle
+        # of the table (and the cpu sparkline with it): the sparkline keeps
+        # at least 12 columns once there's room for a 12-char name + gap
+        cap = 30 if avail >= 52 else 26 if avail >= 44 else 22 if avail >= 34 \
+            else 18
+        if avail >= 12 + 1 + 12:
+            name_w = min(longest, min(cap, max(12, avail - 13)))
+            graph_w = avail - name_w - 1
+            if graph_w < 12:                     # not worth a graph
+                graph_w = 0
+                name_w = avail
+        else:
             graph_w = 0
-            name_w = max(8, rx0 - 2 - name_x)
+            name_w = avail
+        graph_x = name_x + name_w + 1
 
         # header row
         scr.put(name_x, hy, "NAME"[:name_w], Theme.hdr, attr=1)
-        if graph_w >= 6:
-            scr.put(graph_x, hy, "cpu history"[:graph_w], Theme.faint)
+        if graph_w >= 12:
+            lbl = "cpu history" if graph_w >= 11 else "cpu hist"
+            scr.put(graph_x, hy, lbl[:graph_w], Theme.faint)
         colx = rx0
         for lbl, wd in rcols:
             if lbl in ("CPU%", "MEM%") and wd >= 11:
@@ -2385,7 +2490,7 @@ class App:
             dot = "▶" if c.state == "running" else (
                 "⏸" if c.state == "paused" else "■")
             scr.cell(cx, ry, dot, sc, bg)
-            scr.put(name_x, ry, c.name[:name_w],
+            scr.put(name_x, ry, clip_name(c.name, name_w),
                     Theme.sel_fg if selected else Theme.fg, bg,
                     attr=1 if selected else 0)
             c_ncpu = self.model.host_ncpu(c.ssh_dest)
@@ -2442,7 +2547,7 @@ class App:
         iw = w - 4
         yy = y + 1
         sc = state_color(c.state)
-        scr.put(ix, yy, c.name[:iw], Theme.accent, attr=1); yy += 1
+        scr.put(ix, yy, clip_name(c.name, iw), Theme.accent, attr=1); yy += 1
         scr.put(ix, yy, f"{c.state}", sc, attr=1)
         scr.put(ix + len(c.state) + 1, yy, f"{c.status}"[:iw - len(c.state) - 1],
                 Theme.dim); yy += 1
@@ -2539,20 +2644,42 @@ class App:
             scr.put(1, y, f" {self.toast_msg} ", self.toast_col, attr=1)
             return
         if self.mode == "filter":
-            scr.put(1, y, f" filter: {self.filter}", Theme.accent, attr=1)
-            scr.cell(1 + 9 + len(self.filter), y, "█", Theme.accent)
+            scr.put(1, y, f" filter: {self.filter}"[:w - 2], Theme.accent,
+                    attr=1)
+            scr.cell(min(1 + 9 + len(self.filter), w - 2), y, "█",
+                     Theme.accent)
             return
-        keys = ("↑↓ nav  o/[ ] sort  / filter  l logs  s/e shell  f files  "
-                "n net  i inspect  r refresh  y yank  S/T/R/P/K/D acts  "
-                "t theme  H host  ? help  q quit")
-        scr.put(1, y, keys[:w - 2], Theme.dim)
+        # hint bar: keep the essentials on narrow terminals instead of
+        # chopping the list mid-word, and always leave room for ? help / q
+        items = [("↑↓", "nav"), ("o/[ ]", "sort"), ("/", "filter"),
+                 ("l", "logs"), ("s/e", "shell"), ("f", "files"),
+                 ("n", "net"), ("i", "inspect"), ("r", "refresh"),
+                 ("y", "yank"), ("S/T/R/P/K/D", "acts"), ("t", "theme"),
+                 ("H", "host")]
+        tail = "? help  q quit"
+        budget = w - 2 - len(tail) - 2
+        parts, used = [], 0
+        for k, lbl in items:
+            seg = f"{k} {lbl}"
+            need = (2 if parts else 0) + len(seg)
+            if used + need > budget:
+                break
+            parts.append(seg)
+            used += need
+        line = "  ".join(parts)
+        line = (line + ("  " if line else "") + tail)[:w - 2]
+        scr.put(1, y, line, Theme.dim)
 
     def _draw_overlay(self, scr, w, h):
         BG = blend(Theme.bg, Theme.box, 0.30)  # subtly raised panel
         scr.reset_clip()
         if self.mode == "help":
-            ox = max(2, w // 12)
-            oy = max(1, h // 12)
+            # full-bleed on narrow terminals: a floating box wastes the few
+            # columns a phone has
+            if w >= 72:
+                ox, oy = max(2, w // 12), max(1, h // 12)
+            else:
+                ox, oy = 0, 0
             ow = w - ox * 2
             oh = h - oy * 2
             scr.clear_region(ox, oy, ow, oh, BG)
@@ -2586,7 +2713,7 @@ class App:
                     Theme.dim)
             return
         # large, bottom-docked window (logs/inspect/net)
-        ox = max(2, w // 24)
+        ox = max(2, w // 24) if w >= 72 else 0
         ow = w - ox * 2
         oh = max(8, int(h * 0.72))
         oy = h - oh - 1
@@ -2595,9 +2722,17 @@ class App:
         text_w = ow - 2
         scr.clear_region(ox, oy, ow, oh, BG)
         wrap_lbl = "wrap:on" if self.wrap else "wrap:off"
+        # keep the hint bar within the box: it would otherwise eat the title
+        # on narrow terminals
+        right = f"w {wrap_lbl}  ←→ scroll  r refresh  q close"
+        if len(self.overlay_title) + len(right) + 6 > ow:
+            right = f"w {wrap_lbl}  q close"
+        if len(self.overlay_title) + len(right) + 6 > ow:
+            right = "q close"
+        if len(self.overlay_title) + len(right) + 6 > ow:
+            right = ""
         draw_box(scr, ox, oy, ow, oh, self.overlay_title, color=Theme.box_hi,
-                 tcolor=Theme.c_net,
-                 right=f"w {wrap_lbl}  ←→ scroll  r refresh  q close")
+                 tcolor=Theme.c_net, right=right)
         view_h = oh - 2
 
         # build display lines (wrapped or raw)
@@ -2640,8 +2775,10 @@ class App:
 
     def _draw_files(self, scr, w, h):
         BG = blend(Theme.bg, Theme.box, 0.30)
-        ox = max(2, w // 10)
-        oy = max(1, h // 10)
+        if w >= 72:
+            ox, oy = max(2, w // 10), max(1, h // 10)
+        else:
+            ox, oy = 0, 0
         ow = w - ox * 2
         oh = h - oy * 2
         scr.reset_clip()
@@ -2694,9 +2831,6 @@ class App:
         scr.reset_clip()
 
     def _draw_help(self, scr, x, y, w, h):
-        draw_box(scr, x, y, w, h, "help — dtop", color=Theme.box_hi,
-                 right="q close")
-        scr.set_clip(x + 1, y + 1, w - 2, h - 2)
         rows = [
             ("Navigation", ""),
             ("  ↑ / k  ↓ / j", "move selection"),
@@ -2734,24 +2868,46 @@ class App:
             ("  ?", "this help"),
             ("  q", "quit"),
         ]
-        yy = y + 1
+        # two columns when there's room, otherwise key + description stacked
+        # (and the whole thing scrolls, so nothing is unreachable on a phone)
+        keyw = max((len(k) for k, v in rows if v), default=0)
+        desc_x = x + 3 + keyw + 2
+        two_col = desc_x + 22 <= x + w - 2
+        lines = []
         for k, v in rows:
-            if yy >= y + h - 1:
-                break
             if v == "":
-                scr.put(x + 2, yy, k, Theme.title, attr=1)
+                lines.append([(x + 2, k, Theme.title, 1)])
+            elif two_col:
+                lines.append([(x + 3, k, Theme.accent, 0),
+                              (desc_x, v, Theme.fg, 0)])
             else:
-                scr.put(x + 3, yy, k, Theme.accent)
-                scr.put(x + 22, yy, v, Theme.fg)
-            yy += 1
+                lines.append([(x + 3, k, Theme.accent, 0)])
+                lines.append([(x + 5, v, Theme.fg, 0)])
+        view_h = h - 2
+        maxoff = max(0, len(lines) - view_h)
+        self.overlay_maxoff = maxoff
+        off = max(0, min(self.overlay_off, maxoff))
+        self.overlay_off = off
+        hint = "↑↓ scroll  q close" if maxoff else "q close"
+        draw_box(scr, x, y, w, h, "help — dtop", color=Theme.box_hi,
+                 right=hint)
+        scr.set_clip(x + 1, y + 1, w - 2, view_h)
+        for i, segs in enumerate(lines[off:off + view_h]):
+            yy = y + 1 + i
+            for cx, text, col, attr in segs:
+                scr.put(cx, yy, text[:x + w - 1 - cx], col, attr=attr)
+        if maxoff:
+            frac = off / maxoff
+            sb = y + 1 + int(frac * (view_h - 1))
+            scr.cell(x + w - 1, sb, "█", Theme.accent)
         scr.reset_clip()
 
     def _draw_confirm(self, scr, w, h):
         action, cid, name = (list(self.confirm) + [None])[:3]
         msg = f"{action} '{name}' ?"
-        bw = max(40, len(msg) + 8)
+        bw = min(w - 2, max(24, len(msg) + 6))
         bh = 5
-        bx = (w - bw) // 2
+        bx = max(0, (w - bw) // 2)
         by = (h - bh) // 2
         cbg = blend(Theme.bg, Theme.bad, 0.28)
         scr.reset_clip()

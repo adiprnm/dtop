@@ -24,6 +24,7 @@ A [btop](https://github.com/aristocratos/btop)-styled terminal UI to **monitor a
 - **Remote SSH hosts** — monitor servers without SSH-ing in first: destinations come from `~/.ssh/config` (aliases, `Include`s, jump hosts, keys), via a built-in host picker, `--ssh`/`--all`, or `$DTOP_SSH`. Multiple hosts can be watched at once in a single merged table (see below). Press `H` in the TUI to switch hosts without quitting.
 - **Themes** — 6 built-in (`btop`, `gruvbox`, `dracula`, `nord`, `tokyo-night`, `matrix`); cycle live with `t` (persisted), or `--theme NAME`.
 - **Robust rendering** — diff-based redraws (low bandwidth over SSH), wide-character/emoji aware, tab-safe, and everything clipped to its panel.
+- **Responsive to the terminal** — works from a phone over SSH: below 80 columns the host panel stacks into one box, the table sheds columns it cannot fit, the header and footer shorten instead of overlapping, overlays go full-bleed, and help/logs scroll.
 - **Zero dependencies** — pure Python standard library, single file.
 
 ## Requirements

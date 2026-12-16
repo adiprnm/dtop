@@ -3,6 +3,29 @@
 All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.5.0] - 2026-12-17
+
+### Added
+- Responsive layout for small terminals (phone SSH clients, split panes):
+  below 80 columns the host panel collapses into one stacked box with
+  CPU/RAM/SWAP meters and a full-width CPU graph; the container table
+  drops the history sparkline and column meters it cannot fit; the header
+  shortens the host/count info instead of overlapping the clock; the
+  footer keeps only the hints that fit; help and file browsers go
+  full-bleed, and the help overlay now scrolls so nothing is unreachable.
+- The container MEM column (absolute memory usage, e.g. 488.3M) is now
+  kept at every width; it used to be dropped below ~80 columns. CPU% and
+  MEM% stay next to it, just narrower.
+
+### Fixed
+- The selected container could scroll out of view on short terminals
+  (the table counted one row more than it can draw).
+- Box titles and right-hand labels were drawn on top of each other on
+  narrow widths; titles are now trimmed around the label.
+- Logs/inspect/net overlays kept a long hint bar that hid the title;
+  it now shortens as the box gets narrower.
+- The confirm dialog could be wider than the terminal.
+
 ## [0.4.1] - 2026-12-15
 
 ### Changed

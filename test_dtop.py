@@ -437,6 +437,153 @@ def t_demo():
 check("demo_mode", t_demo)
 
 
+def _plain(scr):
+    """Screen -> list of plain text rows (no ANSI, wide-char sentinels gone)."""
+    return ["".join(scr.ch[y]).replace(dtop.WIDE_CONT, "") for y in range(scr.h)]
+
+
+# 23. phone-sized terminals: header stays readable, host box stacks, footer
+#     keeps its essentials and nothing overlaps
+def t_narrow_layout():
+    import re
+    dtop.set_theme("btop")
+    app.mode = "normal"
+    app.filter = ""
+    app.show_all = True
+    app.toast_t = 0                      # clear any toast left by other tests
+    app.compute_visible()
+    for w, h in [(40, 20), (44, 22), (50, 24), (60, 28), (70, 24), (79, 24)]:
+        scr = app.render(w, h)
+        rows = _plain(scr)
+        assert all(len(r) <= w for r in rows), (w, h)
+        hdr = rows[0]
+        assert re.search(r"\d\d:\d\d:\d\d *$", hdr), (w, h, hdr)
+        # a blank column separates the clock from whatever is left of it
+        assert hdr[-10] == " " or hdr[-9] == " ", (w, h, hdr)
+        joined = "\n".join(rows)
+        assert "system" in joined, (w, h)          # stacked host strip
+        assert "? help" in joined and "q quit" in joined, (w, h)
+        # no header cell is drawn past the right edge
+        assert len(hdr) == w, (w, h)
+    # the table title is shortened instead of clipped mid-word
+    assert "ctr" in "\n".join(_plain(app.render(40, 20)))
+check("narrow_layout", t_narrow_layout)
+
+
+# 24. the selected row is always on screen, even in a very short table
+def t_selection_visible():
+    app.mode = "normal"
+    app.filter = ""
+    app.show_all = True
+    app.compute_visible()
+    for w, h in [(40, 10), (40, 12), (50, 14), (60, 16), (80, 20)]:
+        for sel in (0, len(app.visible) - 1):
+            app.sel = sel
+            text = "\n".join(_plain(app.render(w, h)))
+            name = app.visible[sel].name
+            assert name in text, (w, h, sel, name)
+    app.sel = 0
+check("selection_visible", t_selection_visible)
+
+
+# 25. container memory usage (absolute, not just %) stays visible on phones
+def t_memory_visible():
+    app.mode = "normal"
+    app.filter = ""
+    app.show_all = True
+    app.toast_t = 0
+    app.compute_visible()
+    c = app.visible[0]
+    mem = dtop.human_bytes(c.mem_used)
+    assert mem and mem != "0B", "fixture needs a real memory value"
+    for w, h in [(40, 20), (46, 24), (50, 24), (60, 24), (80, 24), (100, 30)]:
+        joined = "\n".join(_plain(app.render(w, h)))
+        assert "MEM" in joined, (w, h, "no MEM column")
+        assert mem in joined, (w, h, f"memory value {mem} not shown")
+check("memory_visible", t_memory_visible)
+
+
+# 26. long container names are capped with an ellipsis so they can't
+#     swallow the sparkline / data columns on a narrow table
+def t_long_names():
+    conts = list(app.model.snapshot())
+    orig = [c.name for c in conts]
+    try:
+        for i, c in enumerate(conts):
+            c.name = f"production-super-long-container-name-{i}"
+        app.mode = "normal"
+        app.filter = ""
+        app.show_all = True
+        app.toast_t = 0
+        app.compute_visible()
+        for w, h in [(40, 20), (60, 24), (70, 24), (80, 24), (100, 30)]:
+            scr = app.render(w, h)
+            rows = _plain(scr)
+            joined = "\n".join(rows)
+            assert "MEM" in joined, (w, h, "memory column lost")
+            assert "…" in joined, (w, h, "long name not ellipsized")
+            # table rows ellipsize; titles (logs/detail) may still show all
+            for row in rows:
+                if "▶" in row or "■" in row:
+                    assert "production-super-long-container-name" not in row, \
+                        (w, h, row)
+            if w >= 60:
+                assert any("cpu history" in r for r in rows), \
+                    (w, h, "sparkline squeezed out by a long name")
+        # nothing spills past the right edge even at phone width
+        for w, h in [(40, 20), (50, 24)]:
+            scr = app.render(w, h)
+            assert all(len(r) == w for r in _plain(scr)), (w, h)
+    finally:
+        for c, n in zip(conts, orig):
+            c.name = n
+check("long_names", t_long_names)
+
+
+# 27. help is scrollable (and full-bleed) on a narrow screen
+def t_help_scroll():
+    app.mode = "help"
+    app.overlay_off = 0
+    first = "\n".join(_plain(app.render(40, 20)))
+    assert "Navigation" in first
+    assert app.overlay_maxoff > 0, "help should overflow a 20-row screen"
+    assert first.splitlines()[0].startswith("╭"), "help should be full-bleed"
+    app.handle("pgdn")
+    app.handle("pgdn")
+    second = "\n".join(_plain(app.render(40, 20)))
+    assert app.overlay_off > 0
+    assert second != first, "pgdn did not scroll the help"
+    app.handle("end")
+    app.render(40, 20)
+    assert app.overlay_off == app.overlay_maxoff
+    app.handle("q")
+    assert app.mode == "normal"
+    app.overlay_off = 0
+check("help_scroll", t_help_scroll)
+
+
+# 26. overlays fit a narrow terminal: title survives, hint stays, no spill
+def t_narrow_overlays():
+    app.overlay_lines = [f"line {i}" for i in range(100)]
+    app.overlay_title = "logs: container-0"
+    app.mode = "logs"
+    app.overlay_bottom = True
+    app.wrap = False
+    rows = _plain(app.render(40, 20))
+    top = next(i for i, r in enumerate(rows) if "logs: container-0" in r)
+    assert "q close" in rows[top], rows[top]
+    assert all(len(r) <= 40 for r in rows)
+    # confirm dialog stays inside the screen
+    app.mode = "confirm"
+    app.confirm = ("remove", "cid", "container-0", None)
+    rows = _plain(app.render(40, 20))
+    assert any("remove 'container-0' ?" in r for r in rows), rows
+    assert all(len(r) <= 40 for r in rows)
+    app.mode = "normal"
+    app.confirm = None
+check("narrow_overlays", t_narrow_overlays)
+
+
 print()
 if fails:
     print(f"FAILED: {len(fails)} -> {fails}")
